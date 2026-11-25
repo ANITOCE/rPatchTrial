@@ -5,12 +5,17 @@
 //! matching) live here and are reported as [`RecordViolation`]s keyed by a
 //! stable rule name from [`rules`].
 
+use std::collections::HashSet;
 use std::fmt;
+use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::digest;
 use crate::error::{ErrorCode, Result, Stage, StageError};
+use crate::ids;
 use crate::task::{CheckKind, ExpectedCheck, TaskRecord};
 
 /// Stable rule identifiers returned by [`GradeRecord::validate`].
@@ -378,6 +383,277 @@ impl GradeRecord {
     /// 14. `config-timeout`
     /// 15. `error-code-stage`
     pub fn validate(&self) -> std::result::Result<(), RecordViolation> {
+        if self.schema_version != 1 {
+            return Err(RecordViolation::new(
+                rules::SCHEMA_VERSION,
+                format!("schemaVersion must be 1, found {}", self.schema_version),
+            ));
+        }
+        if !ids::is_rfc3339_utc(&self.created_at) {
+            return Err(RecordViolation::new(
+                rules::CREATED_AT,
+                format!("createdAt {:?} is not RFC 3339 UTC", self.created_at),
+            ));
+        }
+        if !ids::is_rfc3339_utc(&self.timing.started_at)
+            || !ids::is_rfc3339_utc(&self.timing.finished_at)
+        {
+            return Err(RecordViolation::new(
+                rules::TIMING,
+                "timing.startedAt and timing.finishedAt must be RFC 3339 UTC",
+            ));
+        }
+        match (&self.stage, &self.error) {
+            (None, None) => {}
+            (Some(stage), Some(error)) if error.stage == *stage => {}
+            _ => {
+                return Err(RecordViolation::new(
+                    rules::STAGE_ERROR,
+                    "stage and error must be present together with the same stage",
+                ))
+            }
+        }
+        if let Some(stage) = self.stage {
+            if stage.is_patch_failure() {
+                if self.outcome != Outcome::Failed {
+                    return Err(RecordViolation::new(
+                        rules::STAGE_OUTCOME,
+                        format!("{stage} must have outcome failed"),
+                    ));
+                }
+            } else if self.outcome != Outcome::Error {
+                return Err(RecordViolation::new(
+                    rules::STAGE_OUTCOME,
+                    format!("{stage} must have outcome error"),
+                ));
+            }
+        } else if self.outcome == Outcome::Error {
+            return Err(RecordViolation::new(
+                rules::STAGE_OUTCOME,
+                "outcome error requires a stage",
+            ));
+        }
+
+        if self.outcome == Outcome::Passed {
+            let all_passed = !self.checks.is_empty()
+                && self
+                    .checks
+                    .iter()
+                    .all(|check| check.executed && check.status == Some(CheckStatus::Pass));
+            if !all_passed {
+                return Err(RecordViolation::new(
+                    rules::PASSED,
+                    "passed requires every check executed and passing",
+                ));
+            }
+        }
+        if self.outcome == Outcome::Failed && self.stage.is_none() {
+            let executed_failure = !self.checks.is_empty()
+                && self.checks.iter().all(|check| check.executed)
+                && self
+                    .checks
+                    .iter()
+                    .any(|check| check.status == Some(CheckStatus::Fail));
+            if !executed_failure {
+                return Err(RecordViolation::new(
+                    rules::FAILED,
+                    "failed requires every check executed with at least one failure",
+                ));
+            }
+        }
+        if self
+            .checks
+            .iter()
+            .any(|check| check.executed != check.status.is_some())
+        {
+            return Err(RecordViolation::new(
+                rules::CHECK_EXECUTED_STATUS,
+                "executed checks need a status and unexecuted checks need status null",
+            ));
+        }
+        if self
+            .checks
+            .iter()
+            .enumerate()
+            .any(|(index, check)| self.checks[..index].contains(check))
+        {
+            return Err(RecordViolation::new(
+                rules::CHECKS_DUPLICATE,
+                "checks must not contain identical entries",
+            ));
+        }
+        let mut ids_seen = HashSet::new();
+        for check in &self.checks {
+            if !ids_seen.insert(check.id.as_str()) {
+                return Err(RecordViolation::new(
+                    rules::CHECKS_DUPLICATE_ID,
+                    format!("checks contain id {:?} more than once", check.id),
+                ));
+            }
+        }
+
+        let early_stage = matches!(
+            self.stage,
+            Some(Stage::TaskInput | Stage::RegradeInput | Stage::Internal)
+        );
+        if self.task.is_none()
+            && (!early_stage || self.outcome != Outcome::Error || !self.checks.is_empty())
+        {
+            return Err(RecordViolation::new(
+                rules::TASK_NULL,
+                "task null is limited to early input/internal errors with no checks",
+            ));
+        }
+        if self.candidate.is_none() && (!early_stage || self.outcome != Outcome::Error) {
+            return Err(RecordViolation::new(
+                rules::CANDIDATE_NULL,
+                "candidate null is limited to early input/internal errors",
+            ));
+        }
+        if self.task.is_some() && self.checks.is_empty() {
+            let code = self.error.as_ref().and_then(|error| error.code);
+            let empty_allowed = self.stage == Some(Stage::GradingIncomplete)
+                && matches!(
+                    code,
+                    Some(ErrorCode::ResultReadTimeout | ErrorCode::EntrypointNonzero)
+                );
+            if !empty_allowed {
+                return Err(RecordViolation::new(
+                    rules::CHECKS_REQUIRED,
+                    "parsed tasks require at least one check result",
+                ));
+            }
+        }
+
+        match self.kind {
+            RecordKind::Grade => {
+                if self.parent_record_id.is_some() {
+                    return Err(RecordViolation::new(
+                        rules::PARENT_RECORD_ID,
+                        "grade records must not have a parentRecordId",
+                    ));
+                }
+            }
+            RecordKind::Regrade => match &self.parent_record_id {
+                None => {
+                    if self.stage != Some(Stage::RegradeInput) {
+                        return Err(RecordViolation::new(
+                            rules::PARENT_RECORD_ID,
+                            "regrade records require a parentRecordId outside regrade-input",
+                        ));
+                    }
+                }
+                Some(parent) if parent.is_empty() => {
+                    return Err(RecordViolation::new(
+                        rules::PARENT_RECORD_ID,
+                        "parentRecordId must not be empty",
+                    ));
+                }
+                Some(_) => {}
+            },
+        }
+
+        if matches!(
+            self.stage,
+            Some(Stage::TaskInput | Stage::RegradeInput | Stage::PatchScope)
+        ) {
+            let environment = &self.environment;
+            let has_container_facts = environment.docker_context.is_some()
+                || environment.docker_server_version.is_some()
+                || environment.image_id.is_some()
+                || environment.image_platform.is_some()
+                || environment.baseline_sha.is_some()
+                || environment.container_id.is_some();
+            if has_container_facts {
+                return Err(RecordViolation::new(
+                    rules::STAGE_CONTAINER_FACTS,
+                    "Docker, baseline and container facts must be null before container creation",
+                ));
+            }
+        }
+
+        if self.cleanup.attempted {
+            if self.cleanup.container_removed.is_none() {
+                return Err(RecordViolation::new(
+                    rules::CLEANUP_RESULT,
+                    "attempted cleanup requires a boolean containerRemoved",
+                ));
+            }
+        } else if self.cleanup.container_removed.is_some() {
+            return Err(RecordViolation::new(
+                rules::CLEANUP_RESULT,
+                "cleanup.containerRemoved must be null when cleanup was not attempted",
+            ));
+        }
+        if self.cleanup.container_removed == Some(false) && self.warnings.is_empty() {
+            return Err(RecordViolation::new(
+                rules::CLEANUP_WARNING,
+                "failed container removal requires at least one warning",
+            ));
+        }
+
+        if let Some(candidate) = &self.candidate {
+            match candidate.kind {
+                CandidateKind::Baseline => {
+                    if candidate.file_name.is_some()
+                        || candidate.sha256.is_some()
+                        || candidate.bytes.is_some()
+                    {
+                        return Err(RecordViolation::new(
+                            rules::CANDIDATE_FIELDS,
+                            "baseline candidates must have null patch fields",
+                        ));
+                    }
+                }
+                CandidateKind::Patch => {
+                    let valid = candidate
+                        .file_name
+                        .as_deref()
+                        .is_some_and(|name| !name.is_empty())
+                        && candidate.sha256.as_deref().is_some_and(digest::is_digest)
+                        && candidate.bytes.is_some();
+                    if !valid {
+                        return Err(RecordViolation::new(
+                            rules::CANDIDATE_FIELDS,
+                            "patch candidates require fileName, sha256 and bytes",
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(source) = &self.task_source {
+            if !Path::new(&source.file).is_absolute() || !Path::new(&source.base_dir).is_absolute()
+            {
+                return Err(RecordViolation::new(
+                    rules::TASK_SOURCE_ABSOLUTE,
+                    "taskSource.file and taskSource.baseDir must be absolute",
+                ));
+            }
+        }
+
+        let config_may_be_null = matches!(
+            self.stage,
+            Some(Stage::TaskInput | Stage::RegradeInput | Stage::PatchScope | Stage::Internal)
+        );
+        if !config_may_be_null && self.config.timeout_seconds.is_none() {
+            return Err(RecordViolation::new(
+                rules::CONFIG_TIMEOUT,
+                "config.timeoutSeconds is required for this stage",
+            ));
+        }
+
+        if let (Some(stage), Some(error)) = (self.stage, &self.error) {
+            if let Some(code) = error.code {
+                if !stage.codes().contains(&code) {
+                    return Err(RecordViolation::new(
+                        rules::ERROR_CODE_STAGE,
+                        format!("{code} is not a valid code for {stage}"),
+                    ));
+                }
+            }
+        }
+
         Ok(())
     }
 
@@ -387,34 +663,59 @@ impl GradeRecord {
     /// Rules: `task-snapshot`, `checks-cross-check`, `checks-duplicate-id`.
     pub fn validate_against_task(
         &self,
-        _task: &TaskRecord,
+        task: &TaskRecord,
     ) -> std::result::Result<(), RecordViolation> {
-        Ok(())
+        let expected = TaskSnapshot::from_task(task);
+        if self.task.as_ref() != Some(&expected) {
+            return Err(RecordViolation::new(
+                rules::TASK_SNAPSHOT,
+                "task snapshot does not match the task record",
+            ));
+        }
+        validate_checks(&self.checks, &task.expected_checks)
     }
 
     /// Verifies the record directory leaf equals `recordId` (`record-id-directory`).
-    pub fn verify_dir(&self, _dir: &Path) -> std::result::Result<(), RecordViolation> {
+    pub fn verify_dir(&self, dir: &Path) -> std::result::Result<(), RecordViolation> {
+        let leaf = dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        if leaf.as_deref() != Some(self.record_id.as_str()) {
+            return Err(RecordViolation::new(
+                rules::RECORD_ID_DIRECTORY,
+                format!(
+                    "record directory leaf {:?} does not match recordId {:?}",
+                    leaf, self.record_id
+                ),
+            ));
+        }
         Ok(())
     }
 
     /// Pretty JSON with every key present (nulls included) and a trailing newline.
     pub fn to_json_pretty(&self) -> Result<String> {
-        Err(StageError::new(
-            Stage::Internal,
-            ErrorCode::Internal,
-            "record serialization is not implemented",
-        ))
+        let mut json = serde_json::to_string_pretty(self).map_err(|error| {
+            StageError::new(
+                Stage::Internal,
+                ErrorCode::Internal,
+                format!("cannot serialize record: {error}"),
+            )
+        })?;
+        json.push('\n');
+        Ok(json)
     }
 
     /// Parses `record.json` bytes.
     ///
     /// Failure maps to `regrade-input` / `record-unreadable`.
-    pub fn from_json_bytes(_bytes: &[u8]) -> Result<GradeRecord> {
-        Err(StageError::new(
-            Stage::Internal,
-            ErrorCode::Internal,
-            "record parsing is not implemented",
-        ))
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<GradeRecord> {
+        serde_json::from_slice(bytes).map_err(|error| {
+            StageError::new(
+                Stage::RegradeInput,
+                ErrorCode::RecordUnreadable,
+                format!("record.json is not a valid grade record: {error}"),
+            )
+        })
     }
 }
 
@@ -425,9 +726,39 @@ pub fn record_dir(records_root: &Path, record_id: &str) -> PathBuf {
 
 /// Cross-checks `checks` against `expected` in count, id, order and kind.
 pub fn validate_checks(
-    _checks: &[CheckResult],
-    _expected: &[ExpectedCheck],
+    checks: &[CheckResult],
+    expected: &[ExpectedCheck],
 ) -> std::result::Result<(), RecordViolation> {
+    if checks.len() != expected.len() {
+        return Err(RecordViolation::new(
+            rules::CHECKS_CROSS_CHECK,
+            format!(
+                "checks has {} entries but expectedChecks has {}",
+                checks.len(),
+                expected.len()
+            ),
+        ));
+    }
+    for (index, (check, expected)) in checks.iter().zip(expected).enumerate() {
+        if check.id != expected.id || check.kind != expected.kind {
+            return Err(RecordViolation::new(
+                rules::CHECKS_CROSS_CHECK,
+                format!(
+                    "checks[{index}] ({}, {:?}) does not match expected ({}, {:?})",
+                    check.id, check.kind, expected.id, expected.kind
+                ),
+            ));
+        }
+    }
+    let mut ids_seen = HashSet::new();
+    for check in checks {
+        if !ids_seen.insert(check.id.as_str()) {
+            return Err(RecordViolation::new(
+                rules::CHECKS_DUPLICATE_ID,
+                format!("checks contain id {:?} more than once", check.id),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -436,21 +767,96 @@ pub fn validate_checks(
 /// The write must be atomic (temporary file + rename) so half-written records
 /// are never mistaken for valid ones. Failure maps to `internal` / `internal`
 /// (the CLI turns that into exit code 70).
-pub fn write_record(_dir: &Path, _record: &GradeRecord) -> Result<()> {
-    Err(StageError::new(
-        Stage::Internal,
-        ErrorCode::Internal,
-        "record writing is not implemented",
-    ))
+pub fn write_record(dir: &Path, record: &GradeRecord) -> Result<()> {
+    fs::create_dir_all(dir).map_err(|error| {
+        StageError::new(
+            Stage::Internal,
+            ErrorCode::Internal,
+            format!("cannot create record directory {}: {error}", dir.display()),
+        )
+    })?;
+    let json = record.to_json_pretty()?;
+    let temporary = dir.join(format!(".record.json.{}.tmp", std::process::id()));
+    let destination = dir.join("record.json");
+    let write_result = (|| -> std::io::Result<()> {
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        if destination.exists() {
+            fs::remove_file(&destination)?;
+        }
+        fs::rename(&temporary, &destination)
+    })();
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&temporary);
+        return Err(StageError::new(
+            Stage::Internal,
+            ErrorCode::Internal,
+            format!("cannot write {}: {error}", destination.display()),
+        ));
+    }
+    Ok(())
 }
 
 /// Reads `<dir>/record.json`.
 ///
 /// Unreadable or malformed records map to `regrade-input` / `record-unreadable`.
-pub fn read_record(_dir: &Path) -> Result<GradeRecord> {
-    Err(StageError::new(
-        Stage::Internal,
-        ErrorCode::Internal,
-        "record reading is not implemented",
-    ))
+pub fn read_record(dir: &Path) -> Result<GradeRecord> {
+    let path = dir.join("record.json");
+    let bytes = fs::read(&path).map_err(|error| {
+        StageError::new(
+            Stage::RegradeInput,
+            ErrorCode::RecordUnreadable,
+            format!("cannot read {}: {error}", path.display()),
+        )
+    })?;
+    GradeRecord::from_json_bytes(&bytes)
+}
+
+/// Exclusive lock on one record directory.
+///
+/// The lock is a `.lock` file created with `create_new`; a second writer
+/// observes [`ErrorCode::RecordLockConflict`]. Dropping the guard removes the
+/// lock file so a completed record can be regraded later.
+#[derive(Debug)]
+pub struct RecordDirLock {
+    path: PathBuf,
+}
+
+impl Drop for RecordDirLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Takes the exclusive lock for `dir`, creating the directory if needed.
+pub fn lock_record_dir(dir: &Path) -> Result<RecordDirLock> {
+    fs::create_dir_all(dir).map_err(|error| {
+        StageError::new(
+            Stage::Internal,
+            ErrorCode::Internal,
+            format!("cannot create record directory {}: {error}", dir.display()),
+        )
+    })?;
+    let path = dir.join(".lock");
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => {
+            let _ = writeln!(file, "pid={}", std::process::id());
+            Ok(RecordDirLock { path })
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(StageError::new(
+            Stage::Internal,
+            ErrorCode::RecordLockConflict,
+            format!("record directory {} is locked", dir.display()),
+        )),
+        Err(error) => Err(StageError::new(
+            Stage::Internal,
+            ErrorCode::Internal,
+            format!("cannot lock record directory {}: {error}", dir.display()),
+        )),
+    }
 }
