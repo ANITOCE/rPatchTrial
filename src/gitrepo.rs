@@ -7,7 +7,9 @@
 //!    `git checkout --detach <sha>`, then `git rev-parse HEAD` must equal the
 //!    fixed commit. Used on the host before inputs are copied into a container.
 
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 
 use crate::error::{ErrorCode, Result, Stage, StageError};
 
@@ -15,37 +17,76 @@ use crate::error::{ErrorCode, Result, Stage, StageError};
 ///
 /// Uses `git cat-file -e <commit>^{commit}`; an unknown commit is `Ok(false)`,
 /// not an error. A missing repository is `internal` / `internal`.
-pub fn commit_exists(_repo: &Path, _commit: &str) -> Result<bool> {
-    Ok(false)
+pub fn commit_exists(repo: &Path, commit: &str) -> Result<bool> {
+    ensure_repository(repo)?;
+    let output = git(repo, &["cat-file", "-e", &format!("{commit}^{{commit}}")])?;
+    Ok(output.status.success())
 }
 
 /// Returns `true` when at least one ref contains `commit`.
 ///
 /// Uses `git for-each-ref --contains <commit>`. Objects that still exist after
 /// their branch was deleted are unreachable and must return `Ok(false)`.
-pub fn commit_reachable(_repo: &Path, _commit: &str) -> Result<bool> {
-    Ok(false)
+pub fn commit_reachable(repo: &Path, commit: &str) -> Result<bool> {
+    ensure_repository(repo)?;
+    let output = git(repo, &["for-each-ref", "--contains", commit])?;
+    Ok(output.status.success() && !output.stdout.is_empty())
 }
 
 /// Pre-flight baseline check before any container work.
 ///
 /// - Unknown object → `task-input` / `baseline-missing`
 /// - Object exists but no ref contains it → `task-input` / `baseline-unreachable`
-pub fn verify_baseline(_repo: &Path, _commit: &str) -> Result<()> {
-    Err(StageError::new(
-        Stage::Internal,
-        ErrorCode::Internal,
-        "baseline verification is not implemented",
-    ))
+pub fn verify_baseline(repo: &Path, commit: &str) -> Result<()> {
+    if !commit_exists(repo, commit)? {
+        return Err(StageError::new(
+            Stage::TaskInput,
+            ErrorCode::BaselineMissing,
+            format!(
+                "baseline commit {commit} does not exist in {}",
+                repo.display()
+            ),
+        ));
+    }
+    if !commit_reachable(repo, commit)? {
+        return Err(StageError::new(
+            Stage::TaskInput,
+            ErrorCode::BaselineUnreachable,
+            format!(
+                "baseline commit {commit} is not reachable from any ref in {}",
+                repo.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Writes `git bundle create <dest> --all` for `repo`.
-pub fn create_bundle(_repo: &Path, _dest: &Path) -> Result<()> {
-    Err(StageError::new(
-        Stage::Internal,
-        ErrorCode::Internal,
-        "bundle creation is not implemented",
-    ))
+pub fn create_bundle(repo: &Path, dest: &Path) -> Result<()> {
+    ensure_repository(repo)?;
+    let dest = absolute_path(dest)?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            StageError::new(
+                Stage::Internal,
+                ErrorCode::Internal,
+                format!("cannot create {}: {error}", parent.display()),
+            )
+        })?;
+    }
+    let dest_text = dest.to_string_lossy().into_owned();
+    let output = git(repo, &["bundle", "create", &dest_text, "--all"])?;
+    if !output.status.success() {
+        return Err(StageError::new(
+            Stage::Internal,
+            ErrorCode::Internal,
+            format!(
+                "git bundle creation failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Clones `bundle` into `workdir` (which must not exist), checks out `commit`
@@ -56,10 +97,130 @@ pub fn create_bundle(_repo: &Path, _dest: &Path) -> Result<()> {
 /// - Commit absent from the bundle → `task-input` / `baseline-missing`
 /// - Checkout or `HEAD` mismatch → `environment` / `baseline-checkout-mismatch`
 /// - Other git failures → `internal` / `internal`
-pub fn verify_bundle_clone(_bundle: &Path, _workdir: &Path, _commit: &str) -> Result<String> {
-    Err(StageError::new(
-        Stage::Internal,
-        ErrorCode::Internal,
-        "bundle clone verification is not implemented",
-    ))
+pub fn verify_bundle_clone(bundle: &Path, workdir: &Path, commit: &str) -> Result<String> {
+    let bundle = absolute_path(bundle)?;
+    let workdir = absolute_path(workdir)?;
+    if workdir.exists() {
+        return Err(StageError::new(
+            Stage::Internal,
+            ErrorCode::Internal,
+            format!("clone target {} already exists", workdir.display()),
+        ));
+    }
+    if !bundle.is_file() {
+        return Err(StageError::new(
+            Stage::Internal,
+            ErrorCode::Internal,
+            format!("bundle {} is missing", bundle.display()),
+        ));
+    }
+
+    let bundle_text = bundle.to_string_lossy().into_owned();
+    let workdir_text = workdir.to_string_lossy().into_owned();
+    let clone = run(
+        Path::new("."),
+        &["clone", "-q", &bundle_text, &workdir_text],
+    )?;
+    if !clone.status.success() {
+        return Err(StageError::new(
+            Stage::Internal,
+            ErrorCode::Internal,
+            format!(
+                "git clone of the baseline bundle failed: {}",
+                String::from_utf8_lossy(&clone.stderr).trim()
+            ),
+        ));
+    }
+
+    let exists = git(
+        &workdir,
+        &["cat-file", "-e", &format!("{commit}^{{commit}}")],
+    )?;
+    if !exists.status.success() {
+        return Err(StageError::new(
+            Stage::TaskInput,
+            ErrorCode::BaselineMissing,
+            format!("baseline commit {commit} is not carried by the bundle"),
+        ));
+    }
+
+    let checkout = git(&workdir, &["checkout", "--detach", commit])?;
+    if !checkout.status.success() {
+        return Err(StageError::new(
+            Stage::Environment,
+            ErrorCode::BaselineCheckoutMismatch,
+            format!(
+                "git checkout --detach {commit} failed: {}",
+                String::from_utf8_lossy(&checkout.stderr).trim()
+            ),
+        ));
+    }
+    let head = git(&workdir, &["rev-parse", "HEAD"])?;
+    let resolved = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    if !head.status.success() || !resolved.eq_ignore_ascii_case(commit) {
+        return Err(StageError::new(
+            Stage::Environment,
+            ErrorCode::BaselineCheckoutMismatch,
+            format!("checked out HEAD {resolved:?} does not equal baseline {commit}"),
+        ));
+    }
+    Ok(resolved)
+}
+
+fn git(repo: &Path, args: &[&str]) -> Result<Output> {
+    run(repo, args)
+}
+
+fn run(dir: &Path, args: &[&str]) -> Result<Output> {
+    Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "advice.detachedHead=false",
+            "-c",
+            "core.autocrlf=false",
+        ])
+        .args(args)
+        .output()
+        .map_err(|error| {
+            StageError::new(
+                Stage::Internal,
+                ErrorCode::Internal,
+                format!("cannot run git {args:?}: {error}"),
+            )
+        })
+}
+
+fn ensure_repository(repo: &Path) -> Result<()> {
+    if !repo.is_dir() {
+        return Err(StageError::new(
+            Stage::Internal,
+            ErrorCode::Internal,
+            format!("repository {} is missing", repo.display()),
+        ));
+    }
+    let output = git(repo, &["rev-parse", "--git-dir"])?;
+    if !output.status.success() {
+        return Err(StageError::new(
+            Stage::Internal,
+            ErrorCode::Internal,
+            format!("{} is not a git repository", repo.display()),
+        ));
+    }
+    Ok(())
+}
+
+fn absolute_path(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    std::env::current_dir()
+        .map(|current| current.join(path))
+        .map_err(|error| {
+            StageError::new(
+                Stage::Internal,
+                ErrorCode::Internal,
+                format!("cannot resolve the current directory: {error}"),
+            )
+        })
 }

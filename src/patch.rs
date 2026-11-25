@@ -1,11 +1,16 @@
 //! Unified-diff path parsing and `allowedPaths` scope checking.
 
+use std::collections::HashSet;
+
 use crate::error::{ErrorCode, Result, Stage, StageError};
 
 /// Returns `true` when `bytes` is empty or contains only ASCII/Unicode
 /// whitespace. Such a candidate is graded exactly like `--baseline`.
-pub fn is_blank_patch(_bytes: &[u8]) -> bool {
-    true
+pub fn is_blank_patch(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.trim().is_empty(),
+        Err(_) => false,
+    }
 }
 
 /// Returns `true` when `path` is covered by `allowed`.
@@ -13,8 +18,13 @@ pub fn is_blank_patch(_bytes: &[u8]) -> bool {
 /// A path is covered when it equals an allowed entry or starts with
 /// `<entry>/` (directory prefix at a path-segment boundary). Comparison uses
 /// `/` separators; backslashes are normalized to `/` first.
-pub fn path_allowed(_path: &str, _allowed: &[String]) -> bool {
-    false
+pub fn path_allowed(path: &str, allowed: &[String]) -> bool {
+    let path = normalize_path(path);
+    allowed.iter().any(|entry| {
+        let entry = normalize_path(entry);
+        let entry = entry.trim_end_matches('/');
+        !entry.is_empty() && (path == entry || path.starts_with(&format!("{entry}/")))
+    })
 }
 
 /// Extracts the repository-relative paths touched by a unified diff.
@@ -23,23 +33,91 @@ pub fn path_allowed(_path: &str, _allowed: &[String]) -> bool {
 ///   `rename to`, and `new file mode` / `deleted file mode` hunks.
 /// - Strips the `a/` and `b/` prefixes and maps `/dev/null` to no path.
 /// - Returns each path once, in first-seen order.
-pub fn parse_patch_paths(_bytes: &[u8]) -> Result<Vec<String>> {
-    Err(StageError::new(
-        Stage::Internal,
-        ErrorCode::Internal,
-        "patch path parsing is not implemented",
-    ))
+pub fn parse_patch_paths(bytes: &[u8]) -> Result<Vec<String>> {
+    let text = std::str::from_utf8(bytes).map_err(|error| {
+        StageError::new(
+            Stage::Internal,
+            ErrorCode::Internal,
+            format!("patch is not valid UTF-8: {error}"),
+        )
+    })?;
+
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    let mut in_hunk = false;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            in_hunk = false;
+            let mut tokens = rest.split_whitespace();
+            for token in [tokens.next(), tokens.next()].into_iter().flatten() {
+                push_path(token, &mut paths, &mut seen);
+            }
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+        } else if !in_hunk && (line.starts_with("--- ") || line.starts_with("+++ ")) {
+            let value = line
+                .strip_prefix("--- ")
+                .or_else(|| line.strip_prefix("+++ "))
+                .unwrap_or("")
+                .split('\t')
+                .next()
+                .unwrap_or("");
+            push_path(value, &mut paths, &mut seen);
+        } else if let Some(value) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("rename to "))
+            .or_else(|| line.strip_prefix("copy from "))
+            .or_else(|| line.strip_prefix("copy to "))
+        {
+            push_path(value, &mut paths, &mut seen);
+        }
+    }
+    Ok(paths)
 }
 
 /// Rejects paths outside `allowed`.
 ///
 /// Failure is `patch-scope` / `path-not-allowed` and names the first
 /// offending path in the message.
-pub fn validate_scope(_paths: &[String], _allowed: &[String]) -> Result<()> {
+pub fn validate_scope(paths: &[String], allowed: &[String]) -> Result<()> {
+    for path in paths {
+        if !path_allowed(path, allowed) {
+            return Err(StageError::new(
+                Stage::PatchScope,
+                ErrorCode::PathNotAllowed,
+                format!("{path} is outside allowedPaths"),
+            ));
+        }
+    }
     Ok(())
 }
 
 /// Parses `patch` and validates its paths against `allowed`.
-pub fn check_patch_scope(_patch: &[u8], _allowed: &[String]) -> Result<()> {
-    Ok(())
+pub fn check_patch_scope(patch: &[u8], allowed: &[String]) -> Result<()> {
+    if is_blank_patch(patch) {
+        return Ok(());
+    }
+    let paths = parse_patch_paths(patch)?;
+    validate_scope(&paths, allowed)
+}
+
+fn push_path(token: &str, paths: &mut Vec<String>, seen: &mut HashSet<String>) {
+    let token = token.trim_matches('"');
+    if token == "/dev/null" {
+        return;
+    }
+    let stripped = token
+        .strip_prefix("a/")
+        .or_else(|| token.strip_prefix("b/"))
+        .unwrap_or(token);
+    if stripped.is_empty() {
+        return;
+    }
+    if seen.insert(stripped.to_string()) {
+        paths.push(stripped.to_string());
+    }
+}
+
+fn normalize_path(value: &str) -> String {
+    value.replace('\\', "/")
 }
