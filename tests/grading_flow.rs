@@ -267,6 +267,33 @@ fn applied_patch_scope_is_reverified_in_the_worktree() {
 }
 
 #[test]
+fn post_apply_scope_probe_failure_preserves_container_facts() {
+    let fixture = TaskFixture::new();
+    let patch = fixture.write_patch("applicable.patch", APPLICABLE_PATCH);
+    let runner = fake_runner(&fixture.commit, &results_all_pass())
+        .with_exec(FakeExec::status("status --porcelain", 1));
+
+    let outcome = grading::grade(&fixture.patch_request(&patch), &runner)
+        .expect("scope probe failure writes a record");
+    assert_written(&outcome);
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(
+        stage_of(&outcome),
+        (Some(Stage::Internal), Some(ErrorCode::Internal), 2)
+    );
+    assert_eq!(
+        outcome.record.environment.container_id.as_deref(),
+        Some("fake-container")
+    );
+    assert_eq!(
+        outcome.record.environment.baseline_sha.as_deref(),
+        Some(fixture.commit.as_str())
+    );
+    assert!(outcome.record.cleanup.attempted);
+    assert_eq!(outcome.record.cleanup.container_removed, Some(true));
+}
+
+#[test]
 fn ignored_worktree_changes_are_rejected_too() {
     let fixture = TaskFixture::new();
     let patch = fixture.write_patch("applicable.patch", APPLICABLE_PATCH);

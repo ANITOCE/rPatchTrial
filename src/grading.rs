@@ -1017,7 +1017,12 @@ fn run_grading(
             );
         }
         if let Err(error) = verify_applied_patch_scope(runner, &container, task) {
-            return fail_scope_after_apply(
+            if error.stage == Stage::PatchScope {
+                return fail_scope_after_apply(
+                    record, record_dir, files, started_at, started, runner, &container, error,
+                );
+            }
+            return fail_container(
                 record, record_dir, files, started_at, started, runner, &container, error,
             );
         }
