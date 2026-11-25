@@ -107,7 +107,7 @@ outcome: failed
 
 阶段错误时 `outcome: error` 并输出 `stage: <stage>`、`code: <code>` 与 `error: <message>`。任务未解析时显示 `task: unknown` 与 `checks: (none)`；任务已解析但检查未执行时各项显示 `not-run`。补丁阶段失败输出 `outcome: failed`、`stage: patch-scope|patch-apply` 与对应 `code`，不显示为 `error`。
 
-同一记录目录使用排他锁；锁冲突时后启动进程记 `internal`/`record-lock-conflict` 并退出 `2`。
+同一记录目录使用排他锁；锁冲突时后启动进程以 `internal`/`record-lock-conflict` 退出 `2`，不写记录。
 
 ## 5. `rpatchtrial regrade`
 

@@ -107,7 +107,7 @@ outcome: failed
 
 On a stage error the summary shows `outcome: error` plus `stage: <stage>`, `code: <code>` and `error: <message>`. An unparsed task shows `task: unknown` and `checks: (none)`; a parsed task with unexecuted checks shows `not-run` per check. Patch-stage failures show `outcome: failed`, `stage: patch-scope|patch-apply` and the matching `code`; they never appear as `error`.
 
-A records directory uses an exclusive lock; on conflict the later process records `internal`/`record-lock-conflict` and exits `2`.
+A records directory uses an exclusive lock; on conflict the later process exits `2` with `internal`/`record-lock-conflict` and writes no record.
 
 ## 5. `rpatchtrial regrade`
 
