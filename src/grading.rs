@@ -60,6 +60,26 @@ pub struct GradeOutcome {
     pub exit_code: i32,
 }
 
+/// Inputs for `regrade`: the saved record plus the operator's expectations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegradeRequest {
+    pub record_dir: PathBuf,
+    pub expect_baseline: String,
+    pub expect_image: String,
+    pub expect_tests: String,
+    pub records_dir: PathBuf,
+    pub timeout_seconds: Option<u64>,
+}
+
+/// Regrades a saved record with operator-provided expectations.
+pub fn regrade(_request: &RegradeRequest, _runner: &dyn ContainerRunner) -> Result<GradeOutcome> {
+    Err(StageError::new(
+        Stage::Internal,
+        ErrorCode::Internal,
+        "regrade is not implemented yet",
+    ))
+}
+
 /// Runs one grade end to end.
 ///
 /// Every exit path writes a record except the fatal record-write failure that
