@@ -3,10 +3,12 @@
 //! Field names and rules follow `specs/001-fixed-task-grading/data-model.md` §1
 //! and `contracts/task-record.schema.json`.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::digest;
 use crate::error::{ErrorCode, Result, Stage, StageError};
 use crate::record::TaskSource;
 
@@ -133,6 +135,175 @@ impl TaskRecord {
     ///
     /// Every violation is a `task-input` / `task-schema` error.
     pub fn validate_structure(&self) -> Result<()> {
+        if self.schema_version != TASK_SCHEMA_VERSION {
+            return Err(schema_error(format!(
+                "schemaVersion must be {TASK_SCHEMA_VERSION}, found {}",
+                self.schema_version
+            )));
+        }
+        if !is_semver(&self.task_version) {
+            return Err(schema_error(format!(
+                "taskVersion {:?} is not MAJOR.MINOR.PATCH",
+                self.task_version
+            )));
+        }
+        for (name, value) in [
+            ("taskId", &self.task_id),
+            ("problemStatement", &self.problem_statement),
+            ("baseline.repository", &self.baseline.repository),
+            ("image.reference", &self.image.reference),
+            ("grading.materialsDir", &self.grading.materials_dir),
+        ] {
+            if value.is_empty() {
+                return Err(schema_error(format!("{name} must not be empty")));
+            }
+        }
+        if !is_lower_hex(&self.baseline.commit, 40) {
+            return Err(schema_error(
+                "baseline.commit must be 40 lowercase hex characters",
+            ));
+        }
+        if !digest::is_digest(&self.image.digest) {
+            return Err(schema_error("image.digest must be a sha256 digest"));
+        }
+        if self.image.platform != PLATFORM_LINUX_AMD64 {
+            return Err(schema_error(format!(
+                "image.platform must be {PLATFORM_LINUX_AMD64}"
+            )));
+        }
+        if !digest::is_digest(&self.grading.tests_digest) {
+            return Err(schema_error("grading.testsDigest must be a sha256 digest"));
+        }
+        self.validate_entrypoint()?;
+        self.validate_container_paths()?;
+        self.validate_expected_checks()?;
+        self.validate_allowed_paths()?;
+        if self.timeouts.grading_seconds == 0 {
+            return Err(schema_error("timeouts.gradingSeconds must be positive"));
+        }
+        if self.budgets.agent_wall_clock_seconds == 0 {
+            return Err(schema_error(
+                "budgets.agentWallClockSeconds must be positive",
+            ));
+        }
+        if self.budgets.max_model_requests == 0 {
+            return Err(schema_error("budgets.maxModelRequests must be positive"));
+        }
+        Ok(())
+    }
+
+    fn validate_entrypoint(&self) -> Result<()> {
+        if self.grading.entrypoint.is_empty() {
+            return Err(schema_error("grading.entrypoint must not be empty"));
+        }
+        if self.grading.entrypoint.iter().any(String::is_empty) {
+            return Err(schema_error("grading.entrypoint items must not be empty"));
+        }
+        let placeholders = self
+            .grading
+            .entrypoint
+            .iter()
+            .filter(|item| item.as_str() == RESULTS_PLACEHOLDER)
+            .count();
+        if placeholders != 1 {
+            return Err(schema_error(format!(
+                "grading.entrypoint must contain exactly one {RESULTS_PLACEHOLDER} item"
+            )));
+        }
+        if self.grading.entrypoint[0] == RESULTS_PLACEHOLDER {
+            return Err(schema_error(
+                "grading.entrypoint must start with an executable",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_container_paths(&self) -> Result<()> {
+        for (name, value) in [
+            ("grading.workspace", &self.grading.workspace),
+            ("grading.worktree", &self.grading.worktree),
+            ("grading.resultsPath", &self.grading.results_path),
+        ] {
+            if !is_posix_absolute(value) {
+                return Err(schema_error(format!(
+                    "{name} must be an absolute POSIX container path"
+                )));
+            }
+        }
+        if !is_below(&self.grading.worktree, &self.grading.workspace) {
+            return Err(schema_error(
+                "grading.worktree must be below grading.workspace",
+            ));
+        }
+        if is_below_or_equal(&self.grading.results_path, &self.grading.worktree) {
+            return Err(schema_error(
+                "grading.resultsPath must be outside grading.worktree",
+            ));
+        }
+        if is_below_or_equal(&self.grading.materials_dir, &self.grading.worktree) {
+            return Err(schema_error(
+                "grading.materialsDir must be outside grading.worktree",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_expected_checks(&self) -> Result<()> {
+        if self.expected_checks.is_empty() {
+            return Err(schema_error("expectedChecks must not be empty"));
+        }
+        for (index, check) in self.expected_checks.iter().enumerate() {
+            if !is_check_id(&check.id) {
+                return Err(schema_error(format!(
+                    "expectedChecks[{index}].id {:?} is not a valid check id",
+                    check.id
+                )));
+            }
+            if check.description.is_empty() {
+                return Err(schema_error(format!(
+                    "expectedChecks[{index}].description must not be empty"
+                )));
+            }
+            if self.expected_checks[..index]
+                .iter()
+                .any(|earlier| earlier == check)
+            {
+                return Err(schema_error(format!(
+                    "expectedChecks[{index}] duplicates an earlier entry"
+                )));
+            }
+            if self.expected_checks[..index]
+                .iter()
+                .any(|earlier| earlier.id == check.id)
+            {
+                return Err(schema_error(format!(
+                    "expectedChecks[{index}].id {:?} is not unique",
+                    check.id
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_allowed_paths(&self) -> Result<()> {
+        if self.allowed_paths.is_empty() {
+            return Err(schema_error("allowedPaths must not be empty"));
+        }
+        for path in &self.allowed_paths {
+            if path.is_empty() {
+                return Err(schema_error("allowedPaths entries must not be empty"));
+            }
+            if path.starts_with('/') || path.starts_with('\\') || Path::new(path).is_absolute() {
+                return Err(schema_error(format!(
+                    "allowedPaths entry {path:?} must be relative"
+                )));
+            }
+            if path.split(['/', '\\']).any(|segment| segment == "..") {
+                return Err(schema_error(format!(
+                    "allowedPaths entry {path:?} must not contain .. segments"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -141,22 +312,41 @@ impl TaskRecord {
     ///
     /// Absolute values are kept as-is. The returned `task_file` and `base_dir`
     /// are always absolute.
-    pub fn resolve_paths(&self, _task_file: &Path) -> Result<ResolvedTaskPaths> {
-        Err(StageError::new(
-            Stage::Internal,
-            ErrorCode::Internal,
-            "task path resolution is not implemented",
-        ))
+    pub fn resolve_paths(&self, task_file: &Path) -> Result<ResolvedTaskPaths> {
+        let task_file = absolute_path(task_file)?;
+        let base_dir = task_file
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| task_file.clone());
+        Ok(ResolvedTaskPaths {
+            task_file,
+            base_dir: base_dir.clone(),
+            problem_statement: resolve_against(&base_dir, &self.problem_statement),
+            repository: resolve_against(&base_dir, &self.baseline.repository),
+            materials_dir: resolve_against(&base_dir, &self.grading.materials_dir),
+        })
     }
 
     /// Builds the record anchor: absolute `file`, absolute `baseDir` and the
     /// `sha256:` digest of the task file bytes.
-    pub fn task_source(&self, _task_file: &Path) -> Result<TaskSource> {
-        Err(StageError::new(
-            Stage::Internal,
-            ErrorCode::Internal,
-            "task source anchoring is not implemented",
-        ))
+    pub fn task_source(&self, task_file: &Path) -> Result<TaskSource> {
+        let paths = self.resolve_paths(task_file)?;
+        let digest = digest::file_digest(&paths.task_file).map_err(|error| {
+            StageError::new(
+                Stage::TaskInput,
+                ErrorCode::TaskUnreadable,
+                format!(
+                    "cannot read {}: {}",
+                    paths.task_file.display(),
+                    error.message
+                ),
+            )
+        })?;
+        Ok(TaskSource {
+            file: paths.task_file.to_string_lossy().into_owned(),
+            base_dir: paths.base_dir.to_string_lossy().into_owned(),
+            digest: Some(digest),
+        })
     }
 
     /// Filesystem checks: the materials directory exists and
@@ -164,12 +354,104 @@ impl TaskRecord {
     ///
     /// Missing directory → `task-input` / `materials-missing`; digest
     /// mismatch → `task-input` / `tests-digest-mismatch`.
-    pub fn verify_files(&self, _task_file: &Path) -> Result<ResolvedTaskPaths> {
-        Err(StageError::new(
-            Stage::Internal,
-            ErrorCode::Internal,
-            "materials verification is not implemented",
-        ))
+    pub fn verify_files(&self, task_file: &Path) -> Result<ResolvedTaskPaths> {
+        let paths = self.resolve_paths(task_file)?;
+        if !paths.materials_dir.is_dir() {
+            return Err(StageError::new(
+                Stage::TaskInput,
+                ErrorCode::MaterialsMissing,
+                format!(
+                    "materials directory {} is missing",
+                    paths.materials_dir.display()
+                ),
+            ));
+        }
+        let actual = digest::materials_digest(&paths.materials_dir)?;
+        if actual != self.grading.tests_digest {
+            return Err(StageError::new(
+                Stage::TaskInput,
+                ErrorCode::TestsDigestMismatch,
+                format!(
+                    "grading materials digest {actual} does not match {}",
+                    self.grading.tests_digest
+                ),
+            ));
+        }
+        Ok(paths)
+    }
+}
+
+fn schema_error(message: impl Into<String>) -> StageError {
+    StageError::new(Stage::TaskInput, ErrorCode::TaskSchema, message)
+}
+
+fn is_lower_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn is_semver(value: &str) -> bool {
+    let parts: Vec<&str> = value.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn is_check_id(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    match bytes.next() {
+        Some(first) if first.is_ascii_lowercase() || first.is_ascii_digit() => {}
+        _ => return false,
+    }
+    bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+fn is_posix_absolute(value: &str) -> bool {
+    value.starts_with('/') && !value.contains('\\')
+}
+
+fn normalized_container_path(value: &str) -> &str {
+    if value.len() > 1 {
+        value.trim_end_matches('/')
+    } else {
+        value
+    }
+}
+
+fn is_below(path: &str, parent: &str) -> bool {
+    let path = normalized_container_path(path);
+    let parent = normalized_container_path(parent);
+    path.len() > parent.len() && path.starts_with(parent) && path[parent.len()..].starts_with('/')
+}
+
+fn is_below_or_equal(path: &str, parent: &str) -> bool {
+    normalized_container_path(path) == normalized_container_path(parent) || is_below(path, parent)
+}
+
+fn absolute_path(path: &Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+    std::env::current_dir()
+        .map(|current| current.join(path))
+        .map_err(|error| {
+            StageError::new(
+                Stage::Internal,
+                ErrorCode::Internal,
+                format!("cannot resolve the current directory: {error}"),
+            )
+        })
+}
+
+fn resolve_against(base_dir: &Path, value: &str) -> PathBuf {
+    let path = Path::new(value);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base_dir.join(path)
     }
 }
 
@@ -177,21 +459,41 @@ impl TaskRecord {
 ///
 /// JSON syntax errors map to `task-input` / `task-parse`; shape errors
 /// (missing/unknown fields, wrong types) map to `task-input` / `task-schema`.
-pub fn parse_task(_bytes: &[u8]) -> Result<TaskRecord> {
-    Err(StageError::new(
-        Stage::Internal,
-        ErrorCode::Internal,
-        "task parsing is not implemented",
-    ))
+pub fn parse_task(bytes: &[u8]) -> Result<TaskRecord> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|error| {
+        StageError::new(
+            Stage::TaskInput,
+            ErrorCode::TaskParse,
+            format!("task file is not valid JSON: {error}"),
+        )
+    })?;
+    serde_json::from_value(value).map_err(|error| {
+        StageError::new(
+            Stage::TaskInput,
+            ErrorCode::TaskSchema,
+            format!("task file does not match the schema: {error}"),
+        )
+    })
 }
 
 /// Reads, parses, structurally validates and anchors `task_file`.
 ///
 /// Unreadable files map to `task-input` / `task-unreadable`.
-pub fn load_task(_task_file: &Path) -> Result<LoadedTask> {
-    Err(StageError::new(
-        Stage::Internal,
-        ErrorCode::Internal,
-        "task loading is not implemented",
-    ))
+pub fn load_task(task_file: &Path) -> Result<LoadedTask> {
+    let bytes = fs::read(task_file).map_err(|error| {
+        StageError::new(
+            Stage::TaskInput,
+            ErrorCode::TaskUnreadable,
+            format!("cannot read {}: {error}", task_file.display()),
+        )
+    })?;
+    let task = parse_task(&bytes)?;
+    task.validate_structure()?;
+    let source = task.task_source(task_file)?;
+    let paths = task.resolve_paths(task_file)?;
+    Ok(LoadedTask {
+        task,
+        source,
+        paths,
+    })
 }
