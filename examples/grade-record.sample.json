@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "recordId": "20260101T000000Z-shipping-threshold-abc123",
+  "kind": "grade",
+  "createdAt": "2026-01-01T00:00:00Z",
+  "taskSource": {
+    "file": "C:\\workspace\\rPatchTrial\\tasks\\shipping-threshold\\task.json",
+    "baseDir": "C:\\workspace\\rPatchTrial\\tasks\\shipping-threshold",
+    "digest": "sha256:8a1ef189a88f5840b03e0d782dab9c5f3323afa727c93f2a583e3375680e0945"
+  },
+  "task": {
+    "taskId": "shipping-threshold",
+    "taskVersion": "1.0.0",
+    "baselineCommit": "a5114df4c529e6504fe34147e5c93ec6400493b4",
+    "imageReference": "rust:1.91.1",
+    "imageDigest": "sha256:867f1d1162913c401378a8504fb17fe2032c760dc316448766f150a130204aad",
+    "imagePlatform": "linux/amd64",
+    "testsDigest": "sha256:71885da2f83c757cd71d3a4f41ad6989b679bfcee9188339bfa0923841db8ac8"
+  },
+  "candidate": {
+    "kind": "patch",
+    "fileName": "reference.patch",
+    "sha256": "sha256:8529563488ef6f2af1d606247d98eed9cb22147782b15b68a18a1bcd11e44996",
+    "bytes": 380
+  },
+  "outcome": "passed",
+  "stage": null,
+  "checks": [
+    {
+      "id": "goal-5000",
+      "kind": "goal",
+      "executed": true,
+      "status": "pass",
+      "detail": null
+    },
+    {
+      "id": "regression-4999",
+      "kind": "regression",
+      "executed": true,
+      "status": "pass",
+      "detail": null
+    },
+    {
+      "id": "regression-5001",
+      "kind": "regression",
+      "executed": true,
+      "status": "pass",
+      "detail": null
+    }
+  ],
+  "error": null,
+  "timing": {
+    "startedAt": "2026-01-01T00:00:00Z",
+    "finishedAt": "2026-01-01T00:00:04Z",
+    "durationMs": 4023
+  },
+  "environment": {
+    "hostOs": "windows",
+    "dockerContext": "desktop-linux",
+    "dockerServerVersion": "29.1.2",
+    "imageId": "sha256:867f1d1162913c401378a8504fb17fe2032c760dc316448766f150a130204aad",
+    "imagePlatform": "linux/amd64",
+    "baselineSha": "a5114df4c529e6504fe34147e5c93ec6400493b4",
+    "containerId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  },
+  "config": {
+    "timeoutSeconds": 120
+  },
+  "cleanup": {
+    "attempted": true,
+    "containerRemoved": true,
+    "message": null
+  },
+  "artifacts": {
+    "dir": ".",
+    "patch": "candidate.patch",
+    "results": "results.jsonl",
+    "stdout": "stdout.log",
+    "stderr": "stderr.log"
+  },
+  "warnings": [],
+  "parentRecordId": null
+}
