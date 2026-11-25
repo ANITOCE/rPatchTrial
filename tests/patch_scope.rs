@@ -1,0 +1,131 @@
+//! T009: unified-diff path parsing and `allowedPaths` scope checks.
+
+use rpatchtrial::error::{ErrorCode, Stage};
+use rpatchtrial::patch;
+
+const APPLICABLE: &str = "diff --git a/src/shipping.py b/src/shipping.py\nindex 1111111..2222222 100644\n--- a/src/shipping.py\n+++ b/src/shipping.py\n@@ -1,2 +1,2 @@\n-def shipping_fee_cents(total):\n+def shipping_fee_cents(total):  # touched\n";
+
+const OUT_OF_SCOPE: &str = "diff --git a/tests/test_shipping.py b/tests/test_shipping.py\nindex 3333333..4444444 100644\n--- a/tests/test_shipping.py\n+++ b/tests/test_shipping.py\n@@ -1 +1 @@\n-assert 1 == 1\n+assert 2 == 2\n";
+
+const MULTI_FILE: &str = "diff --git a/src/shipping.py b/src/shipping.py\n--- a/src/shipping.py\n+++ b/src/shipping.py\n@@ -1 +1 @@\n-a\n+b\ndiff --git a/src/new.py b/src/new.py\nnew file mode 100644\n--- /dev/null\n+++ b/src/new.py\n@@ -0,0 +1 @@\n+new\ndiff --git a/src/old.py b/src/old.py\ndeleted file mode 100644\n--- a/src/old.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n";
+
+const RENAME: &str = "diff --git a/src/old_name.py b/src/new_name.py\nsimilarity index 100%\nrename from src/old_name.py\nrename to src/new_name.py\n";
+
+fn paths(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| (*value).to_string()).collect()
+}
+
+#[test]
+fn blank_patches_are_detected() {
+    for blank in [&b""[..], b"\n", b"   \t\r\n\n"] {
+        assert!(patch::is_blank_patch(blank), "expected blank patch");
+    }
+    assert!(!patch::is_blank_patch(APPLICABLE.as_bytes()));
+    assert!(!patch::is_blank_patch(OUT_OF_SCOPE.as_bytes()));
+}
+
+#[test]
+fn parses_single_file_diff() {
+    assert_eq!(
+        patch::parse_patch_paths(APPLICABLE.as_bytes()).ok(),
+        Some(paths(&["src/shipping.py"]))
+    );
+    assert_eq!(
+        patch::parse_patch_paths(b"").ok(),
+        Some(Vec::new()),
+        "a blank patch touches no paths"
+    );
+}
+
+#[test]
+fn parses_multiple_files_and_dev_null() {
+    assert_eq!(
+        patch::parse_patch_paths(MULTI_FILE.as_bytes()).ok(),
+        Some(paths(&["src/shipping.py", "src/new.py", "src/old.py"]))
+    );
+}
+
+#[test]
+fn parses_renames_once() {
+    assert_eq!(
+        patch::parse_patch_paths(RENAME.as_bytes()).ok(),
+        Some(paths(&["src/old_name.py", "src/new_name.py"]))
+    );
+}
+
+#[test]
+fn allowed_paths_match_exact_file_or_directory_prefix() {
+    assert!(patch::path_allowed(
+        "src/shipping.py",
+        &paths(&["src/shipping.py"])
+    ));
+    assert!(!patch::path_allowed(
+        "src/other.py",
+        &paths(&["src/shipping.py"])
+    ));
+
+    let directory = paths(&["src"]);
+    assert!(patch::path_allowed("src/shipping.py", &directory));
+    assert!(patch::path_allowed("src/nested/deep.py", &directory));
+    assert!(
+        !patch::path_allowed("srcx/shipping.py", &directory),
+        "prefixes must end on a path segment"
+    );
+    assert!(!patch::path_allowed("tests/test_shipping.py", &directory));
+
+    assert!(patch::path_allowed("src/shipping.py", &paths(&["src/"])));
+}
+
+#[test]
+fn validate_scope_rejects_first_disallowed_path() {
+    assert_eq!(
+        patch::validate_scope(&paths(&["src/shipping.py"]), &paths(&["src/shipping.py"])),
+        Ok(())
+    );
+
+    let error = patch::validate_scope(
+        &paths(&["src/shipping.py", "tests/test_shipping.py"]),
+        &paths(&["src/shipping.py"]),
+    )
+    .err();
+    assert_eq!(
+        error.as_ref().map(|error| (error.stage, error.code)),
+        Some((Stage::PatchScope, Some(ErrorCode::PathNotAllowed)))
+    );
+    assert_eq!(
+        error.map(|error| error.message.contains("tests/test_shipping.py")),
+        Some(true),
+        "the offending path must be named"
+    );
+}
+
+#[test]
+fn check_patch_scope_accepts_applicable_patch() {
+    assert_eq!(
+        patch::check_patch_scope(APPLICABLE.as_bytes(), &paths(&["src/shipping.py"])),
+        Ok(())
+    );
+    assert_eq!(
+        patch::check_patch_scope(APPLICABLE.as_bytes(), &paths(&["src"])),
+        Ok(())
+    );
+}
+
+#[test]
+fn check_patch_scope_rejects_out_of_scope_patch() {
+    let error = patch::check_patch_scope(OUT_OF_SCOPE.as_bytes(), &paths(&["src"])).err();
+    assert_eq!(
+        error.as_ref().map(|error| (error.stage, error.code)),
+        Some((Stage::PatchScope, Some(ErrorCode::PathNotAllowed)))
+    );
+    assert_eq!(
+        patch::check_patch_scope(OUT_OF_SCOPE.as_bytes(), &paths(&["src", "tests"])),
+        Ok(())
+    );
+}
+
+#[test]
+fn check_patch_scope_ignores_blank_patch() {
+    assert_eq!(patch::check_patch_scope(b"", &paths(&[])), Ok(()));
+    assert_eq!(patch::check_patch_scope(b" \n\t", &paths(&[])), Ok(()));
+}
