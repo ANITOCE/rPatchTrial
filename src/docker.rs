@@ -9,8 +9,11 @@
 //!   cleanup have the deadlines returned by [`timeout_for`] (10/10/30/10/10/10
 //!   seconds); the grading command uses the task/CLI timeout.
 
+use std::io::Read as _;
 use std::path::Path;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::error::{ErrorCode, Result, Stage, StageError};
 use crate::record::{Cleanup, GradeRecord};
@@ -21,11 +24,17 @@ pub const PLATFORM_LINUX_AMD64: &str = "linux/amd64";
 /// Container path holding the read-only grading materials.
 pub const GRADING_ROOT: &str = "/grading";
 
+/// Default container workspace root.
+pub const WORKSPACE_ROOT: &str = "/workspace";
+
 /// User the graded code runs as (nobody:nogroup).
 pub const RUNTIME_USER: &str = "65534:65534";
 
 /// File created by the container entrypoint once `/workspace` is usable.
 pub const READY_FILE: &str = ".ready";
+
+/// Poll interval for readiness probes and child-process deadlines.
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Start deadline.
 pub const START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -55,14 +64,22 @@ pub enum TimeoutPhase {
 /// Fixed deadline for `phase`.
 ///
 /// `TimeoutPhase::Grading` has no fixed deadline; use [`grading_timeout`].
-pub fn timeout_for(_phase: TimeoutPhase) -> Duration {
-    Duration::ZERO
+pub fn timeout_for(phase: TimeoutPhase) -> Duration {
+    match phase {
+        TimeoutPhase::Start => START_TIMEOUT,
+        TimeoutPhase::Readiness => READINESS_TIMEOUT,
+        TimeoutPhase::Copy => COPY_TIMEOUT,
+        TimeoutPhase::Permission => PERMISSION_TIMEOUT,
+        TimeoutPhase::Grading => Duration::ZERO,
+        TimeoutPhase::ResultRead => RESULT_READ_TIMEOUT,
+        TimeoutPhase::Cleanup => CLEANUP_TIMEOUT,
+    }
 }
 
 /// Grading deadline: `override_seconds` wins when present, otherwise
 /// `task_seconds`.
-pub fn grading_timeout(_task_seconds: u64, _override_seconds: Option<u64>) -> Duration {
-    Duration::ZERO
+pub fn grading_timeout(task_seconds: u64, override_seconds: Option<u64>) -> Duration {
+    Duration::from_secs(override_seconds.unwrap_or(task_seconds))
 }
 
 /// How a single container command failed.
@@ -87,13 +104,28 @@ pub struct ImageInspect {
 impl ImageInspect {
     /// Digest from the first repo digest (`rust@sha256:…` → `sha256:…`).
     pub fn digest(&self) -> Option<String> {
-        None
+        self.repo_digests.iter().find_map(|entry| {
+            entry
+                .find("sha256:")
+                .map(|index| entry[index..].to_string())
+        })
     }
 
     /// `environment` / `image-platform-mismatch` when the platform is not
     /// `linux/amd64`.
     pub fn verify_platform(&self) -> Result<()> {
-        Ok(())
+        if self.platform == PLATFORM_LINUX_AMD64 {
+            Ok(())
+        } else {
+            Err(StageError::new(
+                Stage::Environment,
+                ErrorCode::ImagePlatformMismatch,
+                format!(
+                    "image platform {} does not match {PLATFORM_LINUX_AMD64}",
+                    self.platform
+                ),
+            ))
+        }
     }
 }
 
@@ -101,65 +133,101 @@ impl ImageInspect {
 ///
 /// Example: `sha256:867f… ["rust@sha256:867f…"] linux/amd64`.
 /// Unparseable output → `environment` / `image-unavailable`.
-pub fn parse_image_inspect(_output: &str) -> Result<ImageInspect> {
-    Err(StageError::new(
-        Stage::Environment,
-        ErrorCode::ImageUnavailable,
-        "image inspect parsing is not implemented",
-    ))
+pub fn parse_image_inspect(output: &str) -> Result<ImageInspect> {
+    let invalid = || {
+        StageError::new(
+            Stage::Environment,
+            ErrorCode::ImageUnavailable,
+            format!("unparseable docker image inspect output: {output:?}"),
+        )
+    };
+    let start = output.find('[').ok_or_else(invalid)?;
+    let end = output.rfind(']').ok_or_else(invalid)?;
+    if end < start {
+        return Err(invalid());
+    }
+    let id = output[..start].trim();
+    let platform = output[end + 1..].trim();
+    if id.is_empty() || platform.is_empty() {
+        return Err(invalid());
+    }
+    let repo_digests: Vec<String> =
+        serde_json::from_str(&output[start..=end]).map_err(|_| invalid())?;
+    Ok(ImageInspect {
+        id: id.to_string(),
+        repo_digests,
+        platform: platform.to_string(),
+    })
+}
+
+fn describe_failure(failure: &CommandFailure) -> String {
+    match failure {
+        CommandFailure::TimedOut => "command exceeded its deadline".to_string(),
+        CommandFailure::Failed { status, stderr } => match status {
+            Some(status) => format!("command exited {status}: {}", stderr.trim()),
+            None => format!("command failed: {}", stderr.trim()),
+        },
+        CommandFailure::Missing(detail) => format!("command could not be started: {detail}"),
+    }
 }
 
 /// Maps a failed/missing `docker image inspect` to `environment` / `image-unavailable`.
-pub fn inspect_error(_failure: CommandFailure) -> StageError {
+pub fn inspect_error(failure: CommandFailure) -> StageError {
     StageError::new(
-        Stage::Internal,
-        ErrorCode::Internal,
-        "image inspect error mapping is not implemented",
+        Stage::Environment,
+        ErrorCode::ImageUnavailable,
+        format!(
+            "docker image inspect failed: {}",
+            describe_failure(&failure)
+        ),
     )
 }
 
 /// `docker run` failure or timeout → `environment` / `container-start-failed`.
-pub fn start_error(_failure: CommandFailure) -> StageError {
+pub fn start_error(failure: CommandFailure) -> StageError {
     StageError::new(
-        Stage::Internal,
-        ErrorCode::Internal,
-        "start error mapping is not implemented",
+        Stage::Environment,
+        ErrorCode::ContainerStartFailed,
+        format!("container start failed: {}", describe_failure(&failure)),
     )
 }
 
 /// Readiness probe failure or timeout → `environment` / `readiness-timeout`.
-pub fn readiness_error(_failure: CommandFailure) -> StageError {
+pub fn readiness_error(failure: CommandFailure) -> StageError {
     StageError::new(
-        Stage::Internal,
-        ErrorCode::Internal,
-        "readiness error mapping is not implemented",
+        Stage::Environment,
+        ErrorCode::ReadinessTimeout,
+        format!("workspace readiness failed: {}", describe_failure(&failure)),
     )
 }
 
 /// Input/materials copy failure or timeout → `environment` / `materials-copy-failed`.
-pub fn copy_error(_failure: CommandFailure) -> StageError {
+pub fn copy_error(failure: CommandFailure) -> StageError {
     StageError::new(
-        Stage::Internal,
-        ErrorCode::Internal,
-        "copy error mapping is not implemented",
+        Stage::Environment,
+        ErrorCode::MaterialsCopyFailed,
+        format!("materials copy failed: {}", describe_failure(&failure)),
     )
 }
 
 /// Permission probe failure or timeout → `environment` / `materials-not-readonly`.
-pub fn permission_error(_failure: CommandFailure) -> StageError {
+pub fn permission_error(failure: CommandFailure) -> StageError {
     StageError::new(
-        Stage::Internal,
-        ErrorCode::Internal,
-        "permission error mapping is not implemented",
+        Stage::Environment,
+        ErrorCode::MaterialsNotReadonly,
+        format!(
+            "materials read-only verification failed: {}",
+            describe_failure(&failure)
+        ),
     )
 }
 
 /// Result file read failure or timeout → `grading-incomplete` / `result-read-timeout`.
-pub fn result_read_error(_failure: CommandFailure) -> StageError {
+pub fn result_read_error(failure: CommandFailure) -> StageError {
     StageError::new(
-        Stage::Internal,
-        ErrorCode::Internal,
-        "result read error mapping is not implemented",
+        Stage::GradingIncomplete,
+        ErrorCode::ResultReadTimeout,
+        format!("result file read failed: {}", describe_failure(&failure)),
     )
 }
 
@@ -168,6 +236,8 @@ pub fn result_read_error(_failure: CommandFailure) -> StageError {
 pub struct ContainerSpec {
     pub image: String,
     pub platform: String,
+    /// Command appended after the image reference.
+    pub command: Vec<String>,
 }
 
 impl ContainerSpec {
@@ -175,7 +245,13 @@ impl ContainerSpec {
         Self {
             image: image.into(),
             platform: PLATFORM_LINUX_AMD64.to_string(),
+            command: Vec::new(),
         }
+    }
+
+    pub fn with_command(mut self, command: impl IntoIterator<Item = String>) -> Self {
+        self.command = command.into_iter().collect();
+        self
     }
 }
 
@@ -258,15 +334,27 @@ pub trait ContainerRunner {
 /// Probe failure/timeout → `readiness_error`; deadline without a ready report
 /// → `environment` / `readiness-timeout`.
 pub fn wait_ready(
-    _runner: &dyn ContainerRunner,
-    _container: &ContainerId,
-    _deadline: Duration,
+    runner: &dyn ContainerRunner,
+    container: &ContainerId,
+    deadline: Duration,
 ) -> Result<ProbeReport> {
-    Err(StageError::new(
-        Stage::Internal,
-        ErrorCode::Internal,
-        "readiness polling is not implemented",
-    ))
+    let started = Instant::now();
+    loop {
+        match runner.probe_workspace(container) {
+            Ok(report) if report.ready() => return Ok(report),
+            Ok(_) => {}
+            Err(failure) => return Err(readiness_error(failure)),
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= deadline {
+            return Err(StageError::new(
+                Stage::Environment,
+                ErrorCode::ReadinessTimeout,
+                format!("workspace was not ready within {}s", deadline.as_secs_f32()),
+            ));
+        }
+        thread::sleep(POLL_INTERVAL.min(deadline - elapsed));
+    }
 }
 
 /// Verifies [`GRADING_ROOT`] rejects writes from the grading user.
@@ -274,18 +362,44 @@ pub fn wait_ready(
 /// A successful write → `environment` / `materials-not-readonly`;
 /// probe failure/timeout → `permission_error`.
 pub fn verify_materials_readonly(
-    _runner: &dyn ContainerRunner,
-    _container: &ContainerId,
+    runner: &dyn ContainerRunner,
+    container: &ContainerId,
 ) -> Result<()> {
-    Ok(())
+    match runner.materials_write_denied(container) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(StageError::new(
+            Stage::Environment,
+            ErrorCode::MaterialsNotReadonly,
+            format!("{RUNTIME_USER} can write inside {GRADING_ROOT}"),
+        )),
+        Err(failure) => Err(permission_error(failure)),
+    }
 }
 
 /// Builds the `docker run` argument vector.
 ///
 /// Must begin with `run`, include `--pull=never`, include `--platform` followed
 /// by `linux/amd64`, and end with the image reference.
-pub fn run_args(_spec: &ContainerSpec) -> Vec<String> {
-    Vec::new()
+pub fn run_args(spec: &ContainerSpec) -> Vec<String> {
+    let mut args: Vec<String> = [
+        "run",
+        "-d",
+        "--pull=never",
+        "--platform",
+        spec.platform.as_str(),
+        "--network",
+        "none",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        spec.image.as_str(),
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    args.extend(spec.command.iter().cloned());
+    args
 }
 
 /// Deterministic test double: failures are selected up front instead of
@@ -459,6 +573,318 @@ impl ContainerRunner for FakeRunner {
     }
 }
 
+/// Docker CLI implementation of [`ContainerRunner`].
+///
+/// Every child process is bounded by the deadline for its phase; a timed-out
+/// child is killed before the failure is reported.
+#[derive(Debug, Clone)]
+pub struct DockerCli {
+    pub binary: String,
+    pub workspace: String,
+    pub grading_root: String,
+    pub grading_timeout: Duration,
+}
+
+impl DockerCli {
+    pub fn new() -> Self {
+        Self {
+            binary: "docker".to_string(),
+            workspace: WORKSPACE_ROOT.to_string(),
+            grading_root: GRADING_ROOT.to_string(),
+            grading_timeout: Duration::from_secs(600),
+        }
+    }
+
+    pub fn with_binary(mut self, binary: impl Into<String>) -> Self {
+        self.binary = binary.into();
+        self
+    }
+
+    pub fn with_workspace(mut self, workspace: impl Into<String>) -> Self {
+        self.workspace = workspace.into();
+        self
+    }
+
+    pub fn with_grading_timeout(mut self, timeout: Duration) -> Self {
+        self.grading_timeout = timeout;
+        self
+    }
+
+    fn bootstrap_command(&self) -> Vec<String> {
+        let workspace = self.workspace.trim_end_matches('/');
+        let grading = self.grading_root.trim_end_matches('/');
+        vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "set -e; mkdir -p {workspace} {grading}; chmod 777 {workspace}; \
+                 touch {workspace}/{READY_FILE}; chmod -R a-w {grading}; exec sleep infinity"
+            ),
+        ]
+    }
+
+    /// Runs `command` as [`RUNTIME_USER`] and returns its captured output,
+    /// including non-zero exit statuses.
+    pub fn exec_with_timeout(
+        &self,
+        container: &ContainerId,
+        command: &[String],
+        timeout: Duration,
+    ) -> std::result::Result<ExecOutput, CommandFailure> {
+        let raw = self.run_raw(&self.exec_args(container, command), timeout)?;
+        if is_exec_infrastructure_status(raw.status) {
+            return Err(raw_into_failure(raw));
+        }
+        Ok(ExecOutput {
+            status: raw.status.unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&raw.stderr).into_owned(),
+        })
+    }
+
+    fn exec_args(&self, container: &ContainerId, command: &[String]) -> Vec<String> {
+        let mut args = vec![
+            "exec".to_string(),
+            "-u".to_string(),
+            RUNTIME_USER.to_string(),
+            container.0.clone(),
+        ];
+        args.extend(command.iter().cloned());
+        args
+    }
+
+    fn exec_status(
+        &self,
+        container: &ContainerId,
+        command: &[String],
+        timeout: Duration,
+    ) -> std::result::Result<Option<i32>, CommandFailure> {
+        let raw = self.run_raw(&self.exec_args(container, command), timeout)?;
+        if is_exec_infrastructure_status(raw.status) {
+            return Err(raw_into_failure(raw));
+        }
+        Ok(raw.status)
+    }
+
+    fn checked(
+        &self,
+        args: &[String],
+        timeout: Duration,
+    ) -> std::result::Result<RawOutput, CommandFailure> {
+        let raw = self.run_raw(args, timeout)?;
+        if raw.status == Some(0) {
+            Ok(raw)
+        } else {
+            Err(raw_into_failure(raw))
+        }
+    }
+
+    fn run_raw(
+        &self,
+        args: &[String],
+        timeout: Duration,
+    ) -> std::result::Result<RawOutput, CommandFailure> {
+        let mut child = Command::new(&self.binary)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    CommandFailure::Missing(self.binary.clone())
+                } else {
+                    CommandFailure::Missing(format!("{}: {error}", self.binary))
+                }
+            })?;
+
+        let mut stdout_pipe = child.stdout.take().expect("stdout is piped");
+        let mut stderr_pipe = child.stderr.take().expect("stderr is piped");
+        let stdout_reader = thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buffer);
+            buffer
+        });
+        let stderr_reader = thread::spawn(move || {
+            let mut buffer = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut buffer);
+            buffer
+        });
+
+        let started = Instant::now();
+        let mut exit_status = None;
+        let mut timed_out = false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    exit_status = Some(status);
+                    break;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CommandFailure::Failed {
+                        status: None,
+                        stderr: error.to_string(),
+                    });
+                }
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                timed_out = true;
+                break;
+            }
+            thread::sleep(POLL_INTERVAL.min(timeout - elapsed));
+        }
+
+        let stdout = stdout_reader.join().unwrap_or_default();
+        let stderr = stderr_reader.join().unwrap_or_default();
+        if timed_out {
+            return Err(CommandFailure::TimedOut);
+        }
+        Ok(RawOutput {
+            status: exit_status.and_then(|status| status.code()),
+            stdout,
+            stderr,
+        })
+    }
+}
+
+impl Default for DockerCli {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug)]
+struct RawOutput {
+    status: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+fn raw_into_failure(raw: RawOutput) -> CommandFailure {
+    CommandFailure::Failed {
+        status: raw.status,
+        stderr: String::from_utf8_lossy(&raw.stderr).trim().to_string(),
+    }
+}
+
+fn is_exec_infrastructure_status(status: Option<i32>) -> bool {
+    matches!(status, Some(125..=127))
+}
+
+impl ContainerRunner for DockerCli {
+    fn inspect_image(&self, reference: &str) -> std::result::Result<ImageInspect, CommandFailure> {
+        let args = vec![
+            "image".to_string(),
+            "inspect".to_string(),
+            reference.to_string(),
+            "--format".to_string(),
+            "{{.Id}} {{json .RepoDigests}} {{.Os}}/{{.Architecture}}".to_string(),
+        ];
+        let raw = self.checked(&args, COPY_TIMEOUT)?;
+        parse_image_inspect(&String::from_utf8_lossy(&raw.stdout)).map_err(|error| {
+            CommandFailure::Failed {
+                status: raw.status,
+                stderr: error.message,
+            }
+        })
+    }
+
+    fn start(&self, spec: &ContainerSpec) -> std::result::Result<ContainerId, CommandFailure> {
+        let spec = if spec.command.is_empty() {
+            spec.clone().with_command(self.bootstrap_command())
+        } else {
+            spec.clone()
+        };
+        let raw = self.checked(&run_args(&spec), START_TIMEOUT)?;
+        let id = String::from_utf8_lossy(&raw.stdout).trim().to_string();
+        if id.is_empty() {
+            return Err(CommandFailure::Failed {
+                status: raw.status,
+                stderr: "docker run returned no container id".to_string(),
+            });
+        }
+        Ok(ContainerId(id))
+    }
+
+    fn probe_workspace(
+        &self,
+        container: &ContainerId,
+    ) -> std::result::Result<ProbeReport, CommandFailure> {
+        let workspace = self.workspace.trim_end_matches('/');
+        let script = format!("test -f {workspace}/{READY_FILE} && test -w {workspace}");
+        let ready = self.exec_status(
+            container,
+            &["sh".to_string(), "-c".to_string(), script],
+            READINESS_TIMEOUT,
+        )? == Some(0);
+        Ok(ProbeReport {
+            ready_file: ready,
+            writable: ready,
+        })
+    }
+
+    fn materials_write_denied(
+        &self,
+        container: &ContainerId,
+    ) -> std::result::Result<bool, CommandFailure> {
+        let probe = format!("{}/.write-probe", self.grading_root.trim_end_matches('/'));
+        let raw = self.run_raw(
+            &self.exec_args(container, &["touch".to_string(), probe]),
+            PERMISSION_TIMEOUT,
+        )?;
+        match raw.status {
+            Some(0) => Ok(false),
+            Some(1) => Ok(true),
+            _ => Err(raw_into_failure(raw)),
+        }
+    }
+
+    fn copy_in(
+        &self,
+        container: &ContainerId,
+        host: &Path,
+        dest: &str,
+    ) -> std::result::Result<(), CommandFailure> {
+        let args = vec![
+            "cp".to_string(),
+            host.to_string_lossy().into_owned(),
+            format!("{}:{dest}", container.0),
+        ];
+        self.checked(&args, COPY_TIMEOUT).map(|_| ())
+    }
+
+    fn exec(
+        &self,
+        container: &ContainerId,
+        command: &[String],
+    ) -> std::result::Result<ExecOutput, CommandFailure> {
+        self.exec_with_timeout(container, command, self.grading_timeout)
+    }
+
+    fn read_file(
+        &self,
+        container: &ContainerId,
+        path: &str,
+    ) -> std::result::Result<Vec<u8>, CommandFailure> {
+        let raw = self.checked(
+            &self.exec_args(container, &["cat".to_string(), path.to_string()]),
+            RESULT_READ_TIMEOUT,
+        )?;
+        Ok(raw.stdout)
+    }
+
+    fn remove(&self, container: &ContainerId) -> std::result::Result<(), CommandFailure> {
+        let args = vec!["rm".to_string(), "-f".to_string(), container.0.clone()];
+        self.checked(&args, CLEANUP_TIMEOUT).map(|_| ())
+    }
+}
+
 /// Cleanup facts for one run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleanupResult {
@@ -495,8 +921,14 @@ impl CleanupResult {
     /// Maps the `docker rm -f` outcome:
     /// - `Ok(())` → attempted and removed,
     /// - `Err(failure)` → attempted, not removed, message describing the failure.
-    pub fn from_remove(_result: std::result::Result<(), CommandFailure>) -> Self {
-        Self::not_attempted()
+    pub fn from_remove(result: std::result::Result<(), CommandFailure>) -> Self {
+        match result {
+            Ok(()) => Self::removed(),
+            Err(failure) => Self::failed(format!(
+                "docker rm -f failed: {}",
+                describe_failure(&failure)
+            )),
+        }
     }
 
     pub fn to_record(&self) -> Cleanup {
@@ -513,4 +945,15 @@ impl CleanupResult {
 /// - appends a warning when cleanup was attempted but the container was not
 ///   removed,
 /// - never changes `outcome`, `stage`, `error` or `checks`.
-pub fn apply_cleanup(_record: &mut GradeRecord, _result: &CleanupResult) {}
+pub fn apply_cleanup(record: &mut GradeRecord, result: &CleanupResult) {
+    record.cleanup = result.to_record();
+    if result.attempted && result.container_removed == Some(false) {
+        let detail = result
+            .message
+            .clone()
+            .unwrap_or_else(|| "container removal failed".to_string());
+        record
+            .warnings
+            .push(format!("container removal failed: {detail}"));
+    }
+}
