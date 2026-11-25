@@ -349,7 +349,10 @@ fn patch_scope_failure_is_failed_not_error() {
 #[test]
 fn task_validate_json_success_matches_contract() {
     let fixture = TaskFixture::new();
-    let runner = fake_runner(&fixture.commit, &results_all_pass());
+    let runner = rpatchtrial::docker::FakeRunner {
+        failure: Some(rpatchtrial::docker::FakeFailure::Start),
+        ..fake_runner(&fixture.commit, &results_all_pass())
+    };
     let output = run(
         &[
             "rpatchtrial",

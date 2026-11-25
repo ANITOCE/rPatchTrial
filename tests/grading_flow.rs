@@ -451,6 +451,30 @@ fn entrypoint_nonzero_keeps_complete_results_but_gives_no_verdict() {
 }
 
 #[test]
+fn entrypoint_nonzero_wins_over_result_read_failure() {
+    let fixture = TaskFixture::new();
+    let runner = FakeRunner {
+        failure: Some(FakeFailure::ResultRead),
+        ..fake_runner(&fixture.commit, "")
+    }
+    .with_exec(rpatchtrial::docker::FakeExec::status("run_checks.py", 7));
+
+    let outcome = grading::grade(&fixture.baseline_request(), &runner)
+        .expect("nonzero entrypoint writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (
+            Some(Stage::GradingIncomplete),
+            Some(ErrorCode::EntrypointNonzero),
+            2
+        )
+    );
+    assert!(outcome.record.checks.is_empty());
+    assert_eq!(outcome.record.cleanup.container_removed, Some(true));
+}
+
+#[test]
 fn incomplete_result_sets_are_grading_incomplete() {
     let fixture = TaskFixture::new();
     let complete = results_all_pass();
