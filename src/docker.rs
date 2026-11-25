@@ -283,12 +283,27 @@ pub struct ExecOutput {
     pub stderr: String,
 }
 
+/// Docker identity recorded with container-based stages.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DockerEnvironment {
+    pub context: Option<String>,
+    pub server_version: Option<String>,
+}
+
 /// Container operations used by the grading orchestrator.
 ///
 /// [`FakeRunner`] implements this deterministically for tests; the Docker CLI
 /// implementation is added in T014.
 pub trait ContainerRunner {
     fn inspect_image(&self, reference: &str) -> std::result::Result<ImageInspect, CommandFailure>;
+
+    /// Docker context and server version for the record's `environment`.
+    ///
+    /// The default reports both as unknown so deterministic test doubles need
+    /// no Docker engine.
+    fn environment(&self) -> DockerEnvironment {
+        DockerEnvironment::default()
+    }
 
     fn start(&self, spec: &ContainerSpec) -> std::result::Result<ContainerId, CommandFailure>;
 
@@ -573,6 +588,13 @@ impl ContainerRunner for FakeRunner {
             status: Some(1),
             stderr: "no such image".to_string(),
         })
+    }
+
+    fn environment(&self) -> DockerEnvironment {
+        DockerEnvironment {
+            context: Some("fake-context".to_string()),
+            server_version: Some("fake-server".to_string()),
+        }
     }
 
     fn start(&self, _spec: &ContainerSpec) -> std::result::Result<ContainerId, CommandFailure> {
@@ -862,7 +884,34 @@ fn is_exec_infrastructure_status(status: Option<i32>) -> bool {
     matches!(status, Some(125..=127))
 }
 
+fn trimmed(bytes: &[u8]) -> Option<String> {
+    let value = String::from_utf8_lossy(bytes).trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
 impl ContainerRunner for DockerCli {
+    fn environment(&self) -> DockerEnvironment {
+        let context = self
+            .checked(&["context".to_string(), "show".to_string()], COPY_TIMEOUT)
+            .ok()
+            .and_then(|raw| trimmed(&raw.stdout));
+        let server_version = self
+            .checked(
+                &[
+                    "info".to_string(),
+                    "--format".to_string(),
+                    "{{.ServerVersion}}".to_string(),
+                ],
+                COPY_TIMEOUT,
+            )
+            .ok()
+            .and_then(|raw| trimmed(&raw.stdout));
+        DockerEnvironment {
+            context,
+            server_version,
+        }
+    }
+
     fn inspect_image(&self, reference: &str) -> std::result::Result<ImageInspect, CommandFailure> {
         let args = vec![
             "image".to_string(),

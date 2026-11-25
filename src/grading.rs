@@ -167,6 +167,9 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
     record.environment.image_id = Some(image.id);
     record.environment.image_platform = Some(image.platform);
     record.environment.baseline_sha = Some(task.baseline.commit.clone());
+    let docker_environment = runner.environment();
+    record.environment.docker_context = docker_environment.context;
+    record.environment.docker_server_version = docker_environment.server_version;
 
     let spec = ContainerSpec::new(pinned_reference(&task.image.reference, &task.image.digest));
     let container = match runner.start(&spec) {

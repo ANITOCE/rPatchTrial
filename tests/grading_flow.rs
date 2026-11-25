@@ -602,6 +602,14 @@ fn passing_and_failing_verdicts_are_fully_evidenced() {
         passing.record.environment.container_id.as_deref(),
         Some("container-pass")
     );
+    assert_eq!(
+        passing.record.environment.docker_context.as_deref(),
+        Some("fake-context")
+    );
+    assert_eq!(
+        passing.record.environment.docker_server_version.as_deref(),
+        Some("fake-server")
+    );
     assert_eq!(passing.record.config.timeout_seconds, Some(600));
     assert_eq!(passing.record.cleanup.container_removed, Some(true));
     assert_eq!(passing.record.artifacts.dir, ".");
