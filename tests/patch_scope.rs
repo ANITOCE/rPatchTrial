@@ -11,6 +11,12 @@ const MULTI_FILE: &str = "diff --git a/src/shipping.py b/src/shipping.py\n--- a/
 
 const RENAME: &str = "diff --git a/src/old_name.py b/src/new_name.py\nsimilarity index 100%\nrename from src/old_name.py\nrename to src/new_name.py\n";
 
+/// Traditional multi-file unified diff without `diff --git` headers.
+const TRADITIONAL_MULTI_FILE: &str = "--- a/src/shipping.py\n+++ b/src/shipping.py\n@@ -1,2 +1,2 @@\n def shipping_fee_cents(total):\n-    return 800\n+    return 900\n--- a/tests/test_shipping.py\n+++ b/tests/test_shipping.py\n@@ -1,2 +1,2 @@\n def test_fee():\n-    assert fee(1) == 800\n+    assert fee(1) == 900\n";
+
+/// Hunk content lines that start with `---` / `+++` are content, not headers.
+const TRADITIONAL_DASH_CONTENT: &str = "--- a/src/shipping.py\n+++ b/src/shipping.py\n@@ -1,3 +1,3 @@\n def shipping_fee_cents(total):\n--- removed marking\n++++ added marking\n     return 800\n";
+
 fn paths(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_string()).collect()
 }
@@ -50,6 +56,42 @@ fn parses_renames_once() {
     assert_eq!(
         patch::parse_patch_paths(RENAME.as_bytes()).ok(),
         Some(paths(&["src/old_name.py", "src/new_name.py"]))
+    );
+}
+
+#[test]
+fn parses_traditional_multi_file_diff() {
+    assert_eq!(
+        patch::parse_patch_paths(TRADITIONAL_MULTI_FILE.as_bytes()).ok(),
+        Some(paths(&["src/shipping.py", "tests/test_shipping.py"])),
+        "a second file without a diff --git header must still be seen"
+    );
+}
+
+#[test]
+fn dash_prefixed_hunk_content_is_not_a_file_header() {
+    assert_eq!(
+        patch::parse_patch_paths(TRADITIONAL_DASH_CONTENT.as_bytes()).ok(),
+        Some(paths(&["src/shipping.py"]))
+    );
+}
+
+#[test]
+fn check_patch_scope_rejects_traditional_multi_file_patch() {
+    let error = patch::check_patch_scope(TRADITIONAL_MULTI_FILE.as_bytes(), &paths(&["src"])).err();
+    assert_eq!(
+        error.as_ref().map(|error| (error.stage, error.code)),
+        Some((Stage::PatchScope, Some(ErrorCode::PathNotAllowed))),
+        "the out-of-scope second file must be rejected"
+    );
+    assert_eq!(
+        error.map(|error| error.message.contains("tests/test_shipping.py")),
+        Some(true),
+        "the offending path must be named"
+    );
+    assert_eq!(
+        patch::check_patch_scope(TRADITIONAL_MULTI_FILE.as_bytes(), &paths(&["src", "tests"])),
+        Ok(())
     );
 }
 

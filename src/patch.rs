@@ -29,8 +29,12 @@ pub fn path_allowed(path: &str, allowed: &[String]) -> bool {
 
 /// Extracts the repository-relative paths touched by a unified diff.
 ///
-/// - Recognizes `diff --git a/x b/y`, `--- a/x` / `+++ b/y`, `rename from` /
-///   `rename to`, and `new file mode` / `deleted file mode` hunks.
+/// - Recognizes `diff --git a/x b/y`, traditional `--- a/x` / `+++ b/y` file
+///   headers, `rename from` / `rename to`, and `copy from` / `copy to` lines.
+/// - Tracks each `@@ -l,s +l,s @@` hunk until both line counts are consumed, so
+///   a traditional multi-file diff without `diff --git` headers is parsed in
+///   full: the second file's `---`/`+++` header is not mistaken for hunk
+///   content. A line such as `--- x` inside a hunk is content.
 /// - Strips the `a/` and `b/` prefixes and maps `/dev/null` to no path.
 /// - Returns each path once, in first-seen order.
 pub fn parse_patch_paths(bytes: &[u8]) -> Result<Vec<String>> {
@@ -44,17 +48,21 @@ pub fn parse_patch_paths(bytes: &[u8]) -> Result<Vec<String>> {
 
     let mut paths = Vec::new();
     let mut seen = HashSet::new();
-    let mut in_hunk = false;
+    let mut hunk: Option<HunkBody> = None;
     for line in text.lines() {
+        if let Some(body) = hunk.as_mut() {
+            if body.consume(line) {
+                hunk = None;
+            }
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            in_hunk = false;
-            let mut tokens = rest.split_whitespace();
-            for token in [tokens.next(), tokens.next()].into_iter().flatten() {
+            for token in diff_paths(rest).iter().take(2) {
                 push_path(token, true, &mut paths, &mut seen);
             }
         } else if line.starts_with("@@") {
-            in_hunk = true;
-        } else if !in_hunk && (line.starts_with("--- ") || line.starts_with("+++ ")) {
+            hunk = HunkBody::parse(line).filter(|body| !body.finished());
+        } else if line.starts_with("--- ") || line.starts_with("+++ ") {
             let value = line
                 .strip_prefix("--- ")
                 .or_else(|| line.strip_prefix("+++ "))
@@ -73,6 +81,86 @@ pub fn parse_patch_paths(bytes: &[u8]) -> Result<Vec<String>> {
         }
     }
     Ok(paths)
+}
+
+/// Remaining old/new line counts of one unified-diff hunk.
+struct HunkBody {
+    old_remaining: usize,
+    new_remaining: usize,
+}
+
+impl HunkBody {
+    /// Parses `@@ -l,s +l,s @@`; an omitted count means one line.
+    fn parse(header: &str) -> Option<Self> {
+        let rest = header.strip_prefix("@@")?;
+        let end = rest.find("@@")?;
+        let mut old = None;
+        let mut new = None;
+        for token in rest[..end].split_whitespace() {
+            if let Some(range) = token.strip_prefix('-') {
+                old = Some(range_count(range)?);
+            } else if let Some(range) = token.strip_prefix('+') {
+                new = Some(range_count(range)?);
+            }
+        }
+        Some(Self {
+            old_remaining: old?,
+            new_remaining: new?,
+        })
+    }
+
+    fn finished(&self) -> bool {
+        self.old_remaining == 0 && self.new_remaining == 0
+    }
+
+    /// Consumes one hunk line; returns `true` when the hunk is complete.
+    ///
+    /// `git apply` only accepts context (` ` or empty), removal (`-`) and
+    /// addition (`+`) lines here, plus `\ No newline at end of file`.
+    fn consume(&mut self, line: &str) -> bool {
+        match line.as_bytes().first() {
+            Some(b'-') => self.old_remaining = self.old_remaining.saturating_sub(1),
+            Some(b'+') => self.new_remaining = self.new_remaining.saturating_sub(1),
+            Some(b'\\') => {}
+            _ => {
+                self.old_remaining = self.old_remaining.saturating_sub(1);
+                self.new_remaining = self.new_remaining.saturating_sub(1);
+            }
+        }
+        self.finished()
+    }
+}
+
+fn range_count(range: &str) -> Option<usize> {
+    match range.split_once(',') {
+        Some((_, count)) => count.parse().ok(),
+        None => Some(1),
+    }
+}
+
+/// Splits the two paths of a `diff --git` line, honouring double quotes.
+fn diff_paths(rest: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quoted = false;
+    for character in rest.chars() {
+        match character {
+            '"' => {
+                quoted = !quoted;
+                current.push(character);
+            }
+            ' ' | '\t' if !quoted => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(character),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
 }
 
 /// Rejects paths outside `allowed`.
