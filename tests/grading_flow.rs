@@ -13,7 +13,7 @@ use common::{
     fake_runner, fake_runner_with_container, results_all_pass, results_with_failure, TaskFixture,
     APPLICABLE_PATCH, BLANK_PATCH, NOT_APPLICABLE_PATCH, OUT_OF_SCOPE_PATCH,
 };
-use rpatchtrial::docker::{FakeFailure, FakeRunner, ImageInspect, PLATFORM_LINUX_AMD64};
+use rpatchtrial::docker::{FakeExec, FakeFailure, FakeRunner, ImageInspect, PLATFORM_LINUX_AMD64};
 use rpatchtrial::error::{ErrorCode, Stage};
 use rpatchtrial::grading::{self, GradeOutcome};
 use rpatchtrial::record::{self, CandidateKind, CheckStatus, Cleanup, Outcome};
@@ -230,6 +230,109 @@ fn patch_apply_failure_is_failed_exit_one_and_cleans_up() {
 }
 
 #[test]
+fn applied_patch_scope_is_reverified_in_the_worktree() {
+    let fixture = TaskFixture::new();
+    let patch = fixture.write_patch("applicable.patch", APPLICABLE_PATCH);
+    let runner = fake_runner(&fixture.commit, &results_all_pass()).with_exec(FakeExec::stdout(
+        "status --porcelain",
+        "?? tests/test_shipping.py\0",
+    ));
+
+    let outcome = grading::grade(&fixture.patch_request(&patch), &runner)
+        .expect("an out-of-scope worktree change writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (Some(Stage::PatchScope), Some(ErrorCode::PathNotAllowed), 1)
+    );
+    assert_eq!(outcome.record.outcome, Outcome::Failed);
+    assert!(unexecuted(&outcome.record));
+    assert_eq!(
+        outcome
+            .record
+            .error
+            .as_ref()
+            .map(|error| error.message.contains("tests/test_shipping.py")),
+        Some(true),
+        "the untracked out-of-scope path must be named"
+    );
+    assert_eq!(
+        outcome.record.cleanup,
+        Cleanup::not_attempted(),
+        "patch-scope records carry no container facts"
+    );
+    assert_eq!(outcome.record.environment.container_id, None);
+    assert_eq!(outcome.record.environment.baseline_sha, None);
+    assert!(outcome.record.warnings.is_empty());
+}
+
+#[test]
+fn ignored_worktree_changes_are_rejected_too() {
+    let fixture = TaskFixture::new();
+    let patch = fixture.write_patch("applicable.patch", APPLICABLE_PATCH);
+    let runner = fake_runner(&fixture.commit, &results_all_pass()).with_exec(FakeExec::stdout(
+        "status --porcelain",
+        "!! tests/ignored.py\0",
+    ));
+
+    let outcome = grading::grade(&fixture.patch_request(&patch), &runner)
+        .expect("an ignored out-of-scope write writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (Some(Stage::PatchScope), Some(ErrorCode::PathNotAllowed), 1)
+    );
+    assert!(unexecuted(&outcome.record));
+}
+
+#[test]
+fn materials_seal_failure_is_environment() {
+    let fixture = TaskFixture::new();
+    let runner = fake_runner(&fixture.commit, "").with_exec(FakeExec::status("chmod -R a-w", 1));
+
+    let outcome = grading::grade(&fixture.baseline_request(), &runner)
+        .expect("a failed seal writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (
+            Some(Stage::Environment),
+            Some(ErrorCode::MaterialsNotReadonly),
+            2
+        )
+    );
+    assert!(unexecuted(&outcome.record));
+    assert_eq!(outcome.record.cleanup.container_removed, Some(true));
+}
+
+#[test]
+fn bundle_creation_fails_before_any_container_exists() {
+    let fixture = TaskFixture::new();
+    // `for-each-ref` warns about the broken ref but still reports the baseline;
+    // `git bundle create --all` then fails, so the host transport stops first.
+    let broken = fixture.repo.join(".git/refs/heads/broken");
+    fs::create_dir_all(broken.parent().expect("ref parent")).expect("ref directory");
+    fs::write(&broken, "not-a-sha\n").expect("broken ref");
+
+    let runner = FakeRunner::failing(FakeFailure::Start);
+    let outcome = grading::grade(&fixture.baseline_request(), &runner)
+        .expect("a bundle failure writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (Some(Stage::Internal), Some(ErrorCode::Internal), 2)
+    );
+    assert_eq!(
+        outcome.record.environment.container_id, None,
+        "the bundle must be built before the container starts"
+    );
+    assert_eq!(outcome.record.environment.image_id, None);
+    assert_eq!(outcome.record.environment.docker_context, None);
+    assert_eq!(outcome.record.environment.baseline_sha, None);
+    assert_eq!(outcome.record.cleanup, Cleanup::not_attempted());
+}
+
+#[test]
 fn container_start_failure_is_environment_without_cleanup() {
     let fixture = TaskFixture::new();
     let runner = FakeRunner::failing(FakeFailure::Start);
@@ -365,6 +468,10 @@ fn baseline_checkout_mismatch_is_environment() {
             Some(ErrorCode::BaselineCheckoutMismatch),
             2
         )
+    );
+    assert_eq!(
+        outcome.record.environment.baseline_sha, None,
+        "baselineSha is recorded only after HEAD matches the fixed commit"
     );
     assert_eq!(outcome.record.cleanup.container_removed, Some(true));
 }
@@ -839,18 +946,33 @@ fn result_alignment_reports_contract_codes() {
 }
 
 #[test]
-fn record_lock_conflict_is_fatal() {
+fn record_lock_conflict_writes_an_internal_record() {
     let fixture = TaskFixture::new();
     let records = fixture.records_dir();
     fs::create_dir_all(&records).expect("records dir");
     fs::write(records.join(".lock"), "pid=1\n").expect("lock file");
 
-    let error = grading::grade(&fixture.baseline_request(), &FakeRunner::ready())
-        .expect_err("a locked records directory is fatal");
+    let outcome = grading::grade(&fixture.baseline_request(), &FakeRunner::ready())
+        .expect("a locked records directory is recorded as an internal error");
+    assert_written(&outcome);
+    assert_eq!(outcome.exit_code, 2);
     assert_eq!(
-        (error.stage, error.code),
-        (Stage::Internal, Some(ErrorCode::RecordLockConflict))
+        stage_of(&outcome),
+        (
+            Some(Stage::Internal),
+            Some(ErrorCode::RecordLockConflict),
+            2
+        )
     );
+    assert_eq!(outcome.record.outcome, Outcome::Error);
+    assert!(outcome.record.task.is_none());
+    assert!(outcome.record.candidate.is_none());
+    assert!(outcome.record.checks.is_empty());
+    assert_eq!(outcome.record.cleanup, Cleanup::not_attempted());
+    assert_eq!(outcome.record.config.timeout_seconds, None);
+    assert_eq!(outcome.record.environment.container_id, None);
+    assert_eq!(outcome.record.environment.image_id, None);
+    assert_eq!(outcome.record.environment.docker_context, None);
 }
 
 #[test]

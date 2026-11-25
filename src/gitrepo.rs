@@ -94,7 +94,9 @@ pub fn create_bundle(repo: &Path, dest: &Path) -> Result<()> {
 ///
 /// Returns the resolved `HEAD` SHA on success.
 ///
-/// - Commit absent from the bundle → `task-input` / `baseline-missing`
+/// - Commit absent from the bundle → `task-input` / `baseline-unreachable`
+///   (research.md R2: `--all` only carries reachable commits, so an object
+///   that exists in the source repository but has no ref never arrives)
 /// - Checkout or `HEAD` mismatch → `environment` / `baseline-checkout-mismatch`
 /// - Other git failures → `internal` / `internal`
 pub fn verify_bundle_clone(bundle: &Path, workdir: &Path, commit: &str) -> Result<String> {
@@ -139,7 +141,7 @@ pub fn verify_bundle_clone(bundle: &Path, workdir: &Path, commit: &str) -> Resul
     if !exists.status.success() {
         return Err(StageError::new(
             Stage::TaskInput,
-            ErrorCode::BaselineMissing,
+            ErrorCode::BaselineUnreachable,
             format!("baseline commit {commit} is not carried by the bundle"),
         ));
     }

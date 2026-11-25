@@ -499,7 +499,7 @@ fn task_validate_json_failure_matches_contract() {
 }
 
 #[test]
-fn record_lock_conflict_exits_two_and_writes_no_record() {
+fn record_lock_conflict_exits_two_and_records_the_conflict() {
     let fixture = TaskFixture::new();
     let records = fixture.records_dir();
     fs::create_dir_all(&records).expect("records dir");
@@ -519,16 +519,35 @@ fn record_lock_conflict_exits_two_and_writes_no_record() {
         &fake_runner(&fixture.commit, &results_all_pass()),
     );
     assert_eq!(output.exit_code, 2);
+    let value = parse_json(&output);
+    assert_eq!(value["kind"], json!("grade"));
+    assert_eq!(value["outcome"], json!("error"));
+    assert_eq!(value["stage"], json!("internal"));
+    assert_eq!(value["error"]["stage"], json!("internal"));
+    assert_eq!(value["error"]["code"], json!("record-lock-conflict"));
+    assert_eq!(value["task"], Value::Null);
+    assert_eq!(value["candidate"], Value::Null);
+    assert_eq!(value["checks"], json!([]));
+    assert_eq!(value["config"]["timeoutSeconds"], Value::Null);
+    assert_eq!(value["cleanup"]["attempted"], json!(false));
+    assert_eq!(value["cleanup"]["containerRemoved"], Value::Null);
+    assert_eq!(value["environment"]["containerId"], Value::Null);
     assert!(
-        output.stdout.is_empty(),
-        "--json without a record prints nothing"
+        output.stderr.is_empty(),
+        "the internal record carries no warnings: {}",
+        output.stderr
     );
-    assert!(output.stderr.contains("record-lock-conflict"));
     assert_eq!(
         fs::read_dir(&records).expect("read records").count(),
-        1,
-        "only the lock file remains"
+        2,
+        "the lock file and the internal record directory remain"
     );
+    let record_dirs = fs::read_dir(&records)
+        .expect("read records")
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.path().is_dir())
+        .count();
+    assert_eq!(record_dirs, 1, "the conflict must write exactly one record");
 }
 
 #[test]

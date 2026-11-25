@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use rpatchtrial::docker::{
-    self, CleanupResult, CommandFailure, ContainerId, ContainerSpec, FakeFailure, FakeRunner,
-    ImageInspect, TimeoutPhase,
+    self, CleanupResult, CommandFailure, ContainerId, ContainerSpec, FakeExec, FakeFailure,
+    FakeRunner, ImageInspect, TimeoutPhase,
 };
 use rpatchtrial::error::{ErrorCode, Stage};
 use rpatchtrial::record::{
@@ -240,6 +240,32 @@ fn fake_runner_verifies_materials_are_read_only() {
         )
         .err()
         .map(|error| (error.stage, error.code)),
+        Some((Stage::Environment, Some(ErrorCode::MaterialsNotReadonly)))
+    );
+}
+
+#[test]
+fn seal_materials_runs_chmod_recursively_and_maps_failures() {
+    let container = ContainerId("fake".to_string());
+
+    assert_eq!(
+        docker::seal_materials(&FakeRunner::ready(), &container),
+        Ok(())
+    );
+
+    let failing = FakeRunner::ready().with_exec(FakeExec::status("chmod -R a-w", 1));
+    assert_eq!(
+        docker::seal_materials(&failing, &container)
+            .err()
+            .map(|error| (error.stage, error.code)),
+        Some((Stage::Environment, Some(ErrorCode::MaterialsNotReadonly)))
+    );
+
+    let timed_out = FakeRunner::ready().with_exec(FakeExec::timed_out("chmod -R a-w"));
+    assert_eq!(
+        docker::seal_materials(&timed_out, &container)
+            .err()
+            .map(|error| (error.stage, error.code)),
         Some((Stage::Environment, Some(ErrorCode::MaterialsNotReadonly)))
     );
 }

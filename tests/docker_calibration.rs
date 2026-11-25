@@ -272,6 +272,7 @@ struct Observations {
     materials: Vec<std::result::Result<bool, CommandFailure>>,
     copies: Vec<CopyCall>,
     execs: Vec<ExecCall>,
+    root_execs: Vec<ExecCall>,
     reads: Vec<(String, String)>,
     removals: Vec<(String, bool)>,
 }
@@ -294,6 +295,7 @@ impl Observations {
             }).collect::<Vec<_>>(),
             "materialsCopied": self.copies.iter().map(|call| call.dest.clone()).collect::<Vec<_>>(),
             "execCommands": self.execs.iter().map(|call| call.command.clone()).collect::<Vec<_>>(),
+            "rootExecCommands": self.root_execs.iter().map(|call| call.command.clone()).collect::<Vec<_>>(),
             "removals": self.removals.iter().map(|(container, removed)| json!({
                 "containerId": container,
                 "removed": removed,
@@ -386,6 +388,20 @@ impl ContainerRunner for RecordingRunner {
     ) -> std::result::Result<ExecOutput, CommandFailure> {
         let result = self.inner.exec(container, command, timeout);
         self.observed.borrow_mut().execs.push(ExecCall {
+            container: container.0.clone(),
+            command: command.to_vec(),
+        });
+        result
+    }
+
+    fn exec_as_root(
+        &self,
+        container: &ContainerId,
+        command: &[String],
+        timeout: std::time::Duration,
+    ) -> std::result::Result<ExecOutput, CommandFailure> {
+        let result = self.inner.exec_as_root(container, command, timeout);
+        self.observed.borrow_mut().root_execs.push(ExecCall {
             container: container.0.clone(),
             command: command.to_vec(),
         });
@@ -605,6 +621,17 @@ fn assert_container_run(label: &str, outcome: &GradeOutcome, observed: &Observat
         observed.materials,
         vec![Ok::<bool, CommandFailure>(true)],
         "{label}: /grading must reject writes by the grading user"
+    );
+    assert!(
+        observed.root_execs.iter().any(|call| {
+            call.container == container
+                && call.command.len() >= 4
+                && call.command[0] == "chmod"
+                && call.command[1] == "-R"
+                && call.command[2] == "a-w"
+                && call.command[3] == "/grading"
+        }),
+        "{label}: /grading must be sealed read-only as root before the write probe"
     );
     assert!(
         observed.probes >= 1,

@@ -168,7 +168,7 @@ fn bundle_clone_checks_out_non_head_commit() {
 }
 
 #[test]
-fn bundle_clone_reports_missing_commit() {
+fn bundle_clone_reports_absent_commit_as_unreachable() {
     let (temp, _, _) = repo_with_two_commits();
     let bundle = temp.path().join("baseline.bundle");
     assert_eq!(gitrepo::create_bundle(temp.path(), &bundle), Ok(()));
@@ -179,7 +179,8 @@ fn bundle_clone_reports_missing_commit() {
         gitrepo::verify_bundle_clone(&bundle, &clone, missing)
             .err()
             .map(|error| (error.stage, error.code)),
-        Some((Stage::TaskInput, Some(ErrorCode::BaselineMissing)))
+        Some((Stage::TaskInput, Some(ErrorCode::BaselineUnreachable))),
+        "a commit absent from the bundle cannot be reached through any ref"
     );
 }
 
@@ -200,7 +201,7 @@ fn unreachable_commit_is_not_carried_by_the_bundle() {
         gitrepo::verify_bundle_clone(&bundle, &clone, &orphan)
             .err()
             .map(|error| (error.stage, error.code)),
-        Some((Stage::TaskInput, Some(ErrorCode::BaselineMissing))),
+        Some((Stage::TaskInput, Some(ErrorCode::BaselineUnreachable))),
         "bundle --all must not carry unreachable objects"
     );
 }

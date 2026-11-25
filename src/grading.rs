@@ -174,6 +174,69 @@ fn map_regrade_preflight(error: StageError) -> StageError {
     }
 }
 
+/// Maps the bundle-clone failure to the record kind: `grade` reports
+/// `task-input`, `regrade` reports the equivalent `regrade-input` stage.
+fn map_input_stage(kind: RecordKind, error: StageError) -> StageError {
+    if kind == RecordKind::Regrade && error.stage == Stage::TaskInput {
+        StageError {
+            stage: Stage::RegradeInput,
+            code: error.code,
+            message: error.message,
+        }
+    } else {
+        error
+    }
+}
+
+/// `recordId` of the canonical `--record` path, used as `parentRecordId` when a
+/// regrade cannot read its parent because the records directory is locked.
+fn record_id_hint(record_dir: &Path) -> Option<String> {
+    record_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty() && name != "." && name != "..")
+}
+
+/// Writes the `internal`/`record-lock-conflict` record FR-021 requires when
+/// another process holds the records-directory lock.
+///
+/// The record carries no score: `task`, `candidate` and `checks` are empty,
+/// `config` is null and cleanup was not attempted. A regrade record needs a
+/// non-empty `parentRecordId`; when the caller supplied no usable record path
+/// the conflict cannot be recorded and the lock error is returned unchanged.
+#[allow(clippy::too_many_arguments)]
+fn lock_conflict_outcome(
+    records_dir: &Path,
+    kind: RecordKind,
+    parent_record_id: Option<String>,
+    error: &StageError,
+    created_at: String,
+    started_at: SystemTime,
+    started: Instant,
+) -> Result<GradeOutcome> {
+    if kind == RecordKind::Regrade && parent_record_id.is_none() {
+        return Err(StageError::new(
+            Stage::Internal,
+            ErrorCode::RecordLockConflict,
+            error.message.clone(),
+        ));
+    }
+    let record_id = ids::new_record_id(UNKNOWN_TASK_ID)?;
+    let dir = record::record_dir(records_dir, &record_id);
+    let mut record = base_record(record_id, created_at);
+    record.kind = kind;
+    record.parent_record_id = parent_record_id;
+    apply_failure(
+        &mut record,
+        &StageError::new(
+            Stage::Internal,
+            ErrorCode::RecordLockConflict,
+            error.message.clone(),
+        ),
+    );
+    complete(record, &dir, Vec::new(), started_at, started)
+}
+
 /// Regrades a saved record with operator-provided expectations.
 ///
 /// Preconditions are checked in `data-model.md` §6 order with no container:
@@ -185,7 +248,21 @@ pub fn regrade(request: &RegradeRequest, runner: &dyn ContainerRunner) -> Result
     let started_at = SystemTime::now();
     let started = Instant::now();
     let created_at = ids::format_utc(started_at);
-    let _lock = record::lock_record_dir(&request.records_dir)?;
+    let _lock = match record::lock_record_dir(&request.records_dir) {
+        Ok(lock) => lock,
+        Err(error) if error.code == Some(ErrorCode::RecordLockConflict) => {
+            return lock_conflict_outcome(
+                &request.records_dir,
+                RecordKind::Regrade,
+                record_id_hint(&request.record_dir),
+                &error,
+                created_at,
+                started_at,
+                started,
+            );
+        }
+        Err(error) => return Err(error),
+    };
 
     let parent = match record::read_record(&request.record_dir) {
         Ok(parent) => parent,
@@ -700,13 +777,27 @@ pub fn regrade(request: &RegradeRequest, runner: &dyn ContainerRunner) -> Result
 /// Runs one grade end to end.
 ///
 /// Every exit path writes a record except the fatal record-write failure that
-/// maps to exit code 70. A locked records directory is also returned as an
-/// error (`internal`/`record-lock-conflict`, exit code 2).
+/// maps to exit code 70; a locked records directory is recorded as
+/// `internal`/`record-lock-conflict` with an empty score.
 pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<GradeOutcome> {
     let started_at = SystemTime::now();
     let started = Instant::now();
     let created_at = ids::format_utc(started_at);
-    let _lock = record::lock_record_dir(&request.records_dir)?;
+    let _lock = match record::lock_record_dir(&request.records_dir) {
+        Ok(lock) => lock,
+        Err(error) if error.code == Some(ErrorCode::RecordLockConflict) => {
+            return lock_conflict_outcome(
+                &request.records_dir,
+                RecordKind::Grade,
+                None,
+                &error,
+                created_at,
+                started_at,
+                started,
+            );
+        }
+        Err(error) => return Err(error),
+    };
 
     let anchor = task_anchor(&request.task_file);
     let loaded = match task::load_task(&request.task_file) {
@@ -846,9 +937,31 @@ fn run_grading(
         image,
         timeout_override,
     } = run;
+
+    // Host-side transport first: bundle creation and the host clone check run
+    // before any container exists, so an unreachable baseline is an early
+    // input error without Docker or container facts.
+    let staging = match StagingDir::create(&record.record_id) {
+        Ok(staging) => staging,
+        Err(error) => {
+            apply_failure(&mut record, &error);
+            return complete(record, record_dir, files, started_at, started);
+        }
+    };
+    let bundle = staging.path().join("baseline.bundle");
+    if let Err(error) = gitrepo::create_bundle(repository, &bundle) {
+        apply_failure(&mut record, &error);
+        return complete(record, record_dir, files, started_at, started);
+    }
+    let host_clone = staging.path().join("bundle-clone");
+    if let Err(error) = gitrepo::verify_bundle_clone(&bundle, &host_clone, &task.baseline.commit) {
+        let error = map_input_stage(record.kind, error);
+        apply_failure(&mut record, &error);
+        return complete(record, record_dir, files, started_at, started);
+    }
+
     record.environment.image_id = Some(image.id);
     record.environment.image_platform = Some(image.platform);
-    record.environment.baseline_sha = Some(task.baseline.commit.clone());
     let docker_environment = runner.environment();
     record.environment.docker_context = docker_environment.context;
     record.environment.docker_server_version = docker_environment.server_version;
@@ -873,22 +986,13 @@ fn run_grading(
         );
     }
 
-    let staging = match StagingDir::create(&record.record_id) {
-        Ok(staging) => staging,
-        Err(error) => {
-            return fail_container(
-                record, record_dir, files, started_at, started, runner, &container, error,
-            )
-        }
-    };
-    let bundle = staging.path().join("baseline.bundle");
-    if let Err(error) = gitrepo::create_bundle(repository, &bundle) {
+    if let Err(error) = copy_inputs(runner, &container, materials_dir, &bundle, candidate) {
         return fail_container(
             record, record_dir, files, started_at, started, runner, &container, error,
         );
     }
 
-    if let Err(error) = copy_inputs(runner, &container, materials_dir, &bundle, candidate) {
+    if let Err(error) = docker::seal_materials(runner, &container) {
         return fail_container(
             record, record_dir, files, started_at, started, runner, &container, error,
         );
@@ -900,15 +1004,23 @@ fn run_grading(
         );
     }
 
-    if let Err(error) = checkout_baseline(runner, &container, task) {
-        return fail_container(
-            record, record_dir, files, started_at, started, runner, &container, error,
-        );
+    match checkout_baseline(runner, &container, task) {
+        Ok(resolved) => record.environment.baseline_sha = Some(resolved),
+        Err(error) => {
+            return fail_container(
+                record, record_dir, files, started_at, started, runner, &container, error,
+            )
+        }
     }
 
     if matches!(candidate, CandidateState::Patch { .. }) {
         if let Err(error) = apply_patch(runner, &container, task) {
             return fail_container(
+                record, record_dir, files, started_at, started, runner, &container, error,
+            );
+        }
+        if let Err(error) = verify_applied_patch_scope(runner, &container, task) {
+            return fail_scope_after_apply(
                 record, record_dir, files, started_at, started, runner, &container, error,
             );
         }
@@ -1367,7 +1479,7 @@ fn checkout_baseline(
     runner: &dyn ContainerRunner,
     container: &ContainerId,
     task: &TaskRecord,
-) -> Result<()> {
+) -> Result<String> {
     let worktree = task.grading.worktree.as_str();
     let commit = task.baseline.commit.as_str();
     let timeout = docker::timeout_for(TimeoutPhase::Copy);
@@ -1417,7 +1529,7 @@ fn checkout_baseline(
             "checked out HEAD {resolved:?} does not equal baseline {commit}"
         )));
     }
-    Ok(())
+    Ok(resolved.to_string())
 }
 
 fn exec_checkout(
@@ -1479,6 +1591,74 @@ fn patch_apply_error(message: impl Into<String>) -> StageError {
     StageError::new(Stage::PatchApply, ErrorCode::PatchApplyFailed, message)
 }
 
+/// Re-checks `allowedPaths` against the working tree after `git apply`.
+///
+/// The pre-container check parses the diff text; this guard asks Git for the
+/// paths that actually changed, including untracked and ignored new files, so
+/// a patch that hides files from the textual check is still rejected as
+/// `patch-scope` / `path-not-allowed` before any grading command runs.
+fn verify_applied_patch_scope(
+    runner: &dyn ContainerRunner,
+    container: &ContainerId,
+    task: &TaskRecord,
+) -> Result<()> {
+    let command = vec![
+        "git".to_string(),
+        "-C".to_string(),
+        task.grading.worktree.clone(),
+        "status".to_string(),
+        "--porcelain=v1".to_string(),
+        "-z".to_string(),
+        "--untracked-files=all".to_string(),
+        "--ignored=matching".to_string(),
+    ];
+    let output = runner
+        .exec(container, &command, docker::timeout_for(TimeoutPhase::Copy))
+        .map_err(|failure| {
+            StageError::new(
+                Stage::Internal,
+                ErrorCode::Internal,
+                format!("cannot read the applied patch scope: {failure:?}"),
+            )
+        })?;
+    if output.status != 0 {
+        return Err(StageError::new(
+            Stage::Internal,
+            ErrorCode::Internal,
+            format!(
+                "git status exited {}: {}",
+                output.status,
+                output.stderr.trim()
+            ),
+        ));
+    }
+    patch::validate_scope(&parse_status_paths(&output.stdout), &task.allowed_paths)
+}
+
+/// Extracts changed paths from `git status --porcelain=v1 -z` output.
+///
+/// Each entry is `XY <path>`; a rename or copy is followed by its original
+/// path in the next NUL-separated field, which is changed as well.
+fn parse_status_paths(output: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut fields = output.split('\0');
+    while let Some(field) = fields.next() {
+        if field.len() < 4 {
+            continue;
+        }
+        let status = &field[..2];
+        paths.push(field[3..].to_string());
+        if status.contains('R') || status.contains('C') {
+            if let Some(original) = fields.next() {
+                if !original.is_empty() {
+                    paths.push(original.to_string());
+                }
+            }
+        }
+    }
+    paths
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fail_container(
     mut record: GradeRecord,
@@ -1492,6 +1672,40 @@ fn fail_container(
 ) -> Result<GradeOutcome> {
     let cleanup = CleanupResult::from_remove(runner.remove(container));
     docker::apply_cleanup(&mut record, &cleanup);
+    apply_failure(&mut record, &error);
+    complete(record, record_dir, files, started_at, started)
+}
+
+/// Records a `patch-scope` breach found inside the container.
+///
+/// The approved record contract requires every `patch-scope` record to carry
+/// no Docker/container facts and `cleanup.attempted=false`, even though this
+/// guard runs after `git apply`. The container is still removed and a removal
+/// failure stays visible as a warning.
+#[allow(clippy::too_many_arguments)]
+fn fail_scope_after_apply(
+    mut record: GradeRecord,
+    record_dir: &Path,
+    files: Vec<PendingArtifact>,
+    started_at: SystemTime,
+    started: Instant,
+    runner: &dyn ContainerRunner,
+    container: &ContainerId,
+    error: StageError,
+) -> Result<GradeOutcome> {
+    let cleanup = CleanupResult::from_remove(runner.remove(container));
+    if let Some(message) = cleanup.message.clone() {
+        record
+            .warnings
+            .push(format!("late patch-scope container cleanup: {message}"));
+    }
+    record.environment.docker_context = None;
+    record.environment.docker_server_version = None;
+    record.environment.image_id = None;
+    record.environment.image_platform = None;
+    record.environment.baseline_sha = None;
+    record.environment.container_id = None;
+    record.cleanup = record::Cleanup::not_attempted();
     apply_failure(&mut record, &error);
     complete(record, record_dir, files, started_at, started)
 }
@@ -1659,5 +1873,47 @@ impl StagingDir {
 impl Drop for StagingDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundle_clone_stage_maps_to_the_record_kind() {
+        let grade = StageError::new(Stage::TaskInput, ErrorCode::BaselineUnreachable, "missing");
+        let mapped = map_input_stage(RecordKind::Grade, grade);
+        assert_eq!(
+            (mapped.stage, mapped.code),
+            (Stage::TaskInput, Some(ErrorCode::BaselineUnreachable))
+        );
+
+        let regrade = StageError::new(Stage::TaskInput, ErrorCode::BaselineUnreachable, "missing");
+        let mapped = map_input_stage(RecordKind::Regrade, regrade);
+        assert_eq!(
+            (mapped.stage, mapped.code),
+            (Stage::RegradeInput, Some(ErrorCode::BaselineUnreachable))
+        );
+
+        let internal = StageError::new(Stage::Internal, ErrorCode::Internal, "boom");
+        let mapped = map_input_stage(RecordKind::Regrade, internal);
+        assert_eq!(mapped.stage, Stage::Internal);
+    }
+
+    #[test]
+    fn status_paths_cover_modified_untracked_ignored_and_renamed_entries() {
+        let output =
+            " M src/shipping.py\0?? tests/new.py\0!! target/out.py\0R  src/a.py\0src/b.py\0";
+        assert_eq!(
+            parse_status_paths(output),
+            vec![
+                "src/shipping.py",
+                "tests/new.py",
+                "target/out.py",
+                "src/a.py",
+                "src/b.py",
+            ]
+        );
     }
 }

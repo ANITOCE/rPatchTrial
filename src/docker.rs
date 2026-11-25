@@ -4,7 +4,8 @@
 //! - `docker run` uses `--pull=never --platform linux/amd64`.
 //! - Readiness is probed as the grading user (`65534:65534`) with
 //!   `test -f <workspace>/.ready && test -w <workspace>`.
-//! - `/grading` must reject writes from the grading user.
+//! - `/grading` is sealed read-only as root (`chmod -R a-w`) after the copy
+//!   and must then reject writes from the grading user for every entry.
 //! - Start, readiness, materials copy, permission probe, result read and
 //!   cleanup have the deadlines returned by [`timeout_for`] (10/10/30/10/10/10
 //!   seconds); the grading command uses the task/CLI timeout.
@@ -335,6 +336,18 @@ pub trait ContainerRunner {
         timeout: Duration,
     ) -> std::result::Result<ExecOutput, CommandFailure>;
 
+    /// Runs `command` as root inside the container.
+    ///
+    /// Only used to seal copied `/grading` materials (`chmod -R a-w`), which
+    /// `docker cp` writes as root with host ownership and modes. Graded code
+    /// itself never runs as root.
+    fn exec_as_root(
+        &self,
+        container: &ContainerId,
+        command: &[String],
+        timeout: Duration,
+    ) -> std::result::Result<ExecOutput, CommandFailure>;
+
     fn read_file(
         &self,
         container: &ContainerId,
@@ -370,6 +383,30 @@ pub fn wait_ready(
             ));
         }
         thread::sleep(POLL_INTERVAL.min(deadline - elapsed));
+    }
+}
+
+/// Makes every copied [`GRADING_ROOT`] entry read-only for the grading user.
+///
+/// `docker cp` copies host ownership and modes, so the copied bundle, patch
+/// and materials may still be writable by their owner. The recursive `a-w`
+/// is applied as root and bounded by the copy deadline; failure or timeout →
+/// `environment` / `materials-not-readonly`.
+pub fn seal_materials(runner: &dyn ContainerRunner, container: &ContainerId) -> Result<()> {
+    let command = vec![
+        "chmod".to_string(),
+        "-R".to_string(),
+        "a-w".to_string(),
+        GRADING_ROOT.to_string(),
+    ];
+    match runner.exec_as_root(container, &command, timeout_for(TimeoutPhase::Copy)) {
+        Ok(output) if output.status == 0 => Ok(()),
+        Ok(output) => Err(StageError::new(
+            Stage::Environment,
+            ErrorCode::MaterialsNotReadonly,
+            format!("chmod -R a-w {GRADING_ROOT} exited {}", output.status),
+        )),
+        Err(failure) => Err(permission_error(failure)),
     }
 }
 
@@ -665,6 +702,32 @@ impl ContainerRunner for FakeRunner {
         }
     }
 
+    fn exec_as_root(
+        &self,
+        _container: &ContainerId,
+        command: &[String],
+        _timeout: Duration,
+    ) -> std::result::Result<ExecOutput, CommandFailure> {
+        let joined = command.join(" ");
+        let reply = self
+            .exec_script
+            .iter()
+            .find(|reply| joined.contains(&reply.contains));
+        match reply {
+            Some(reply) if reply.timed_out => Err(CommandFailure::TimedOut),
+            Some(reply) => Ok(ExecOutput {
+                status: reply.status,
+                stdout: reply.stdout.clone(),
+                stderr: reply.stderr.clone(),
+            }),
+            None => Ok(ExecOutput {
+                status: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        }
+    }
+
     fn read_file(
         &self,
         _container: &ContainerId,
@@ -750,10 +813,14 @@ impl DockerCli {
     }
 
     fn exec_args(&self, container: &ContainerId, command: &[String]) -> Vec<String> {
+        self.exec_args_as(RUNTIME_USER, container, command)
+    }
+
+    fn exec_args_as(&self, user: &str, container: &ContainerId, command: &[String]) -> Vec<String> {
         let mut args = vec![
             "exec".to_string(),
             "-u".to_string(),
-            RUNTIME_USER.to_string(),
+            user.to_string(),
             container.0.clone(),
         ];
         args.extend(command.iter().cloned());
@@ -968,8 +1035,18 @@ impl ContainerRunner for DockerCli {
         container: &ContainerId,
     ) -> std::result::Result<bool, CommandFailure> {
         let probe = format!("{}/.write-probe", self.grading_root.trim_end_matches('/'));
+        // Rejecting one directory write is not enough: every copied entry must
+        // reject writes too, so any writable path inside the materials counts
+        // as a breach.
+        let root = self.grading_root.trim_end_matches('/');
+        let script = format!(
+            "if [ ! -d {root} ]; then exit 2; fi; \
+             if touch {probe} 2>/dev/null; then exit 0; fi; \
+             if find {root} -writable -print -quit 2>/dev/null | grep -q .; then exit 0; fi; \
+             exit 1"
+        );
         let raw = self.run_raw(
-            &self.exec_args(container, &["touch".to_string(), probe]),
+            &self.exec_args(container, &["sh".to_string(), "-c".to_string(), script]),
             PERMISSION_TIMEOUT,
         )?;
         match raw.status {
@@ -1000,6 +1077,23 @@ impl ContainerRunner for DockerCli {
         timeout: Duration,
     ) -> std::result::Result<ExecOutput, CommandFailure> {
         self.exec_with_timeout(container, command, timeout)
+    }
+
+    fn exec_as_root(
+        &self,
+        container: &ContainerId,
+        command: &[String],
+        timeout: Duration,
+    ) -> std::result::Result<ExecOutput, CommandFailure> {
+        let raw = self.run_raw(&self.exec_args_as("0", container, command), timeout)?;
+        if is_exec_infrastructure_status(raw.status) {
+            return Err(raw_into_failure(raw));
+        }
+        Ok(ExecOutput {
+            status: raw.status.unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&raw.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&raw.stderr).into_owned(),
+        })
     }
 
     fn read_file(

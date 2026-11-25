@@ -218,6 +218,36 @@ fn assert_environment(outcome: &GradeOutcome, parent: &GradeOutcome, code: Error
     assert_eq!(outcome.record.cleanup, Cleanup::not_attempted());
 }
 
+#[test]
+fn lock_conflict_records_internal_with_the_parent_record() {
+    let fixture = TaskFixture::new();
+    let graded = grade_baseline(&fixture);
+    fs::write(fixture.records_dir().join(".lock"), "pid=1\n").expect("lock file");
+
+    let outcome = run_regrade(
+        &regrade_request(&fixture, &graded.record_dir),
+        &FakeRunner::ready(),
+    );
+    assert_written(&outcome);
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.record.kind, RecordKind::Regrade);
+    assert_eq!(
+        stage_of(&outcome),
+        (Some(Stage::Internal), Some(ErrorCode::RecordLockConflict))
+    );
+    assert_eq!(
+        outcome.record.parent_record_id.as_deref(),
+        Some(graded.record.record_id.as_str()),
+        "the canonical --record leaf names the parent"
+    );
+    assert!(outcome.record.task.is_none());
+    assert!(outcome.record.candidate.is_none());
+    assert!(outcome.record.checks.is_empty());
+    assert_eq!(outcome.record.cleanup, Cleanup::not_attempted());
+    assert_eq!(outcome.record.config.timeout_seconds, None);
+    assert_eq!(outcome.record.environment.container_id, None);
+}
+
 // ---------------------------------------------------------------------------
 // CLI usage
 // ---------------------------------------------------------------------------
@@ -748,6 +778,15 @@ impl ContainerRunner for NoDocker {
     }
 
     fn exec(
+        &self,
+        _container: &ContainerId,
+        _command: &[String],
+        _timeout: Duration,
+    ) -> std::result::Result<ExecOutput, CommandFailure> {
+        Err(docker_missing())
+    }
+
+    fn exec_as_root(
         &self,
         _container: &ContainerId,
         _command: &[String],
