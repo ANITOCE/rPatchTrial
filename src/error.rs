@@ -37,17 +37,35 @@ impl Stage {
 
     /// Contract spelling, e.g. `"patch-scope"`.
     pub fn as_str(self) -> &'static str {
-        ""
+        match self {
+            Stage::TaskInput => "task-input",
+            Stage::PatchScope => "patch-scope",
+            Stage::PatchApply => "patch-apply",
+            Stage::Environment => "environment",
+            Stage::GradingTimeout => "grading-timeout",
+            Stage::GradingIncomplete => "grading-incomplete",
+            Stage::RegradeInput => "regrade-input",
+            Stage::Internal => "internal",
+        }
     }
 
     /// Parses a contract spelling, returning `None` for unknown values.
-    pub fn from_slug(_value: &str) -> Option<Stage> {
-        None
+    pub fn from_slug(value: &str) -> Option<Stage> {
+        Stage::ALL.into_iter().find(|stage| stage.as_str() == value)
     }
 
     /// Error codes the contract allows for this stage, in contract order.
     pub fn codes(self) -> &'static [ErrorCode] {
-        &[]
+        match self {
+            Stage::TaskInput => TASK_INPUT_CODES,
+            Stage::PatchScope => PATCH_SCOPE_CODES,
+            Stage::PatchApply => PATCH_APPLY_CODES,
+            Stage::Environment => ENVIRONMENT_CODES,
+            Stage::GradingTimeout => GRADING_TIMEOUT_CODES,
+            Stage::GradingIncomplete => GRADING_INCOMPLETE_CODES,
+            Stage::RegradeInput => REGRADE_INPUT_CODES,
+            Stage::Internal => INTERNAL_CODES,
+        }
     }
 
     /// `true` for the stages that end a run as a phase error (exit code 2).
@@ -55,14 +73,74 @@ impl Stage {
     /// `patch-scope` and `patch-apply` are candidate failures (exit code 1)
     /// and are therefore not phase errors.
     pub fn is_phase_error(self) -> bool {
-        false
+        !self.is_patch_failure()
     }
 
     /// `true` for the candidate-failure stages `patch-scope` and `patch-apply`.
     pub fn is_patch_failure(self) -> bool {
-        false
+        matches!(self, Stage::PatchScope | Stage::PatchApply)
     }
 }
+
+const TASK_INPUT_CODES: &[ErrorCode] = &[
+    ErrorCode::TaskParse,
+    ErrorCode::TaskSchema,
+    ErrorCode::TaskUnreadable,
+    ErrorCode::BaselineMissing,
+    ErrorCode::BaselineUnreachable,
+    ErrorCode::ImageMissing,
+    ErrorCode::ImagePlatformMismatch,
+    ErrorCode::TestsDigestMismatch,
+    ErrorCode::MaterialsMissing,
+    ErrorCode::AnchorInvalid,
+];
+
+const PATCH_SCOPE_CODES: &[ErrorCode] = &[ErrorCode::PathNotAllowed];
+
+const PATCH_APPLY_CODES: &[ErrorCode] = &[ErrorCode::PatchApplyFailed];
+
+const ENVIRONMENT_CODES: &[ErrorCode] = &[
+    ErrorCode::DockerUnavailable,
+    ErrorCode::ImageUnavailable,
+    ErrorCode::ImagePlatformMismatch,
+    ErrorCode::ContainerStartFailed,
+    ErrorCode::ReadinessTimeout,
+    ErrorCode::MaterialsNotReadonly,
+    ErrorCode::MaterialsCopyFailed,
+    ErrorCode::BaselineCheckoutMismatch,
+];
+
+const GRADING_TIMEOUT_CODES: &[ErrorCode] = &[ErrorCode::Timeout];
+
+const GRADING_INCOMPLETE_CODES: &[ErrorCode] = &[
+    ErrorCode::MissingCheck,
+    ErrorCode::DuplicateCheck,
+    ErrorCode::UnknownCheck,
+    ErrorCode::CheckOrderMismatch,
+    ErrorCode::MalformedResult,
+    ErrorCode::ResultReadTimeout,
+    ErrorCode::EntrypointNonzero,
+];
+
+const REGRADE_INPUT_CODES: &[ErrorCode] = &[
+    ErrorCode::RecordUnreadable,
+    ErrorCode::RecordIdMismatch,
+    ErrorCode::TaskSourceMissing,
+    ErrorCode::SnapshotMissing,
+    ErrorCode::SnapshotDigestMismatch,
+    ErrorCode::SnapshotMismatch,
+    ErrorCode::CandidateMissing,
+    ErrorCode::CandidateMismatch,
+    ErrorCode::ExpectationMismatch,
+    ErrorCode::BaselineMissing,
+    ErrorCode::BaselineUnreachable,
+    ErrorCode::ImageMissing,
+    ErrorCode::ImagePlatformMismatch,
+    ErrorCode::TestsDigestMismatch,
+    ErrorCode::PathUnresolved,
+];
+
+const INTERNAL_CODES: &[ErrorCode] = &[ErrorCode::RecordLockConflict, ErrorCode::Internal];
 
 impl fmt::Display for Stage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -165,19 +243,111 @@ impl ErrorCode {
 
     /// Contract spelling, e.g. `"container-start-failed"`.
     pub fn as_str(self) -> &'static str {
-        ""
+        match self {
+            ErrorCode::TaskParse => "task-parse",
+            ErrorCode::TaskSchema => "task-schema",
+            ErrorCode::TaskUnreadable => "task-unreadable",
+            ErrorCode::BaselineMissing => "baseline-missing",
+            ErrorCode::BaselineUnreachable => "baseline-unreachable",
+            ErrorCode::ImageMissing => "image-missing",
+            ErrorCode::ImagePlatformMismatch => "image-platform-mismatch",
+            ErrorCode::TestsDigestMismatch => "tests-digest-mismatch",
+            ErrorCode::MaterialsMissing => "materials-missing",
+            ErrorCode::AnchorInvalid => "anchor-invalid",
+            ErrorCode::PathNotAllowed => "path-not-allowed",
+            ErrorCode::PatchApplyFailed => "patch-apply-failed",
+            ErrorCode::DockerUnavailable => "docker-unavailable",
+            ErrorCode::ImageUnavailable => "image-unavailable",
+            ErrorCode::ContainerStartFailed => "container-start-failed",
+            ErrorCode::ReadinessTimeout => "readiness-timeout",
+            ErrorCode::MaterialsNotReadonly => "materials-not-readonly",
+            ErrorCode::MaterialsCopyFailed => "materials-copy-failed",
+            ErrorCode::BaselineCheckoutMismatch => "baseline-checkout-mismatch",
+            ErrorCode::Timeout => "timeout",
+            ErrorCode::MissingCheck => "missing-check",
+            ErrorCode::DuplicateCheck => "duplicate-check",
+            ErrorCode::UnknownCheck => "unknown-check",
+            ErrorCode::CheckOrderMismatch => "check-order-mismatch",
+            ErrorCode::MalformedResult => "malformed-result",
+            ErrorCode::ResultReadTimeout => "result-read-timeout",
+            ErrorCode::EntrypointNonzero => "entrypoint-nonzero",
+            ErrorCode::RecordUnreadable => "record-unreadable",
+            ErrorCode::RecordIdMismatch => "record-id-mismatch",
+            ErrorCode::TaskSourceMissing => "task-source-missing",
+            ErrorCode::SnapshotMissing => "snapshot-missing",
+            ErrorCode::SnapshotDigestMismatch => "snapshot-digest-mismatch",
+            ErrorCode::SnapshotMismatch => "snapshot-mismatch",
+            ErrorCode::CandidateMissing => "candidate-missing",
+            ErrorCode::CandidateMismatch => "candidate-mismatch",
+            ErrorCode::ExpectationMismatch => "expectation-mismatch",
+            ErrorCode::PathUnresolved => "path-unresolved",
+            ErrorCode::RecordLockConflict => "record-lock-conflict",
+            ErrorCode::Internal => "internal",
+        }
     }
 
     /// Parses a contract spelling, returning `None` for unknown values.
-    pub fn from_slug(_value: &str) -> Option<ErrorCode> {
-        None
+    pub fn from_slug(value: &str) -> Option<ErrorCode> {
+        ErrorCode::ALL
+            .into_iter()
+            .find(|code| code.as_str() == value)
     }
 
     /// Stages that accept this code, in contract order.
     pub fn stages(self) -> &'static [Stage] {
-        &[]
+        match self {
+            ErrorCode::TaskParse
+            | ErrorCode::TaskSchema
+            | ErrorCode::TaskUnreadable
+            | ErrorCode::MaterialsMissing
+            | ErrorCode::AnchorInvalid => TASK_INPUT_ONLY,
+            ErrorCode::BaselineMissing
+            | ErrorCode::BaselineUnreachable
+            | ErrorCode::ImageMissing
+            | ErrorCode::TestsDigestMismatch => TASK_INPUT_AND_REGRADE,
+            ErrorCode::ImagePlatformMismatch => PLATFORM_STAGES,
+            ErrorCode::PathNotAllowed => PATCH_SCOPE_ONLY,
+            ErrorCode::PatchApplyFailed => PATCH_APPLY_ONLY,
+            ErrorCode::DockerUnavailable
+            | ErrorCode::ImageUnavailable
+            | ErrorCode::ContainerStartFailed
+            | ErrorCode::ReadinessTimeout
+            | ErrorCode::MaterialsNotReadonly
+            | ErrorCode::MaterialsCopyFailed
+            | ErrorCode::BaselineCheckoutMismatch => ENVIRONMENT_ONLY,
+            ErrorCode::Timeout => GRADING_TIMEOUT_ONLY,
+            ErrorCode::MissingCheck
+            | ErrorCode::DuplicateCheck
+            | ErrorCode::UnknownCheck
+            | ErrorCode::CheckOrderMismatch
+            | ErrorCode::MalformedResult
+            | ErrorCode::ResultReadTimeout
+            | ErrorCode::EntrypointNonzero => GRADING_INCOMPLETE_ONLY,
+            ErrorCode::RecordUnreadable
+            | ErrorCode::RecordIdMismatch
+            | ErrorCode::TaskSourceMissing
+            | ErrorCode::SnapshotMissing
+            | ErrorCode::SnapshotDigestMismatch
+            | ErrorCode::SnapshotMismatch
+            | ErrorCode::CandidateMissing
+            | ErrorCode::CandidateMismatch
+            | ErrorCode::ExpectationMismatch
+            | ErrorCode::PathUnresolved => REGRADE_INPUT_ONLY,
+            ErrorCode::RecordLockConflict | ErrorCode::Internal => INTERNAL_ONLY,
+        }
     }
 }
+
+const TASK_INPUT_ONLY: &[Stage] = &[Stage::TaskInput];
+const TASK_INPUT_AND_REGRADE: &[Stage] = &[Stage::TaskInput, Stage::RegradeInput];
+const PLATFORM_STAGES: &[Stage] = &[Stage::TaskInput, Stage::Environment, Stage::RegradeInput];
+const PATCH_SCOPE_ONLY: &[Stage] = &[Stage::PatchScope];
+const PATCH_APPLY_ONLY: &[Stage] = &[Stage::PatchApply];
+const ENVIRONMENT_ONLY: &[Stage] = &[Stage::Environment];
+const GRADING_TIMEOUT_ONLY: &[Stage] = &[Stage::GradingTimeout];
+const GRADING_INCOMPLETE_ONLY: &[Stage] = &[Stage::GradingIncomplete];
+const REGRADE_INPUT_ONLY: &[Stage] = &[Stage::RegradeInput];
+const INTERNAL_ONLY: &[Stage] = &[Stage::Internal];
 
 impl fmt::Display for ErrorCode {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
