@@ -79,11 +79,11 @@ rpatchtrial grade --task <task.json> (--candidate <patch-file> | --baseline)
 行为：
 
 1. 解析并校验任务输入；失败退出 `2`，记录 `task-input`（任务未解析时 `task` 与 `checks` 为空）。
-2. 校验基准提交存在且被引用包含、镜像摘要与平台、评分素材摘要；失败退出 `2`，记录 `task-input` 或 `environment`。
-3. 检查补丁范围；越界退出 `1`，记录 `patch-scope`（`outcome=failed`，不执行检查）。
+2. 校验基准提交存在且被引用包含，在宿主克隆 `git bundle --all` 并确认可检出固定提交（不可检出记 `task-input`/`baseline-unreachable`），再校验镜像摘要与平台、评分素材摘要；均在任何容器创建前完成，失败退出 `2`，记录 `task-input` 或 `environment`。
+3. 检查补丁范围；越界退出 `1`，记录 `patch-scope`（`outcome=failed`，不执行检查）。补丁应用后再按 `git status` 复核工作树实际改动（含未跟踪与被忽略的新文件），仍越界时同样记 `patch-scope`/`path-not-allowed`。
 4. 以 `--pull=never --platform linux/amd64` 启动容器（期限 10 秒），以被测身份检查 `/workspace/.ready` 与写权限（探针期限 10 秒）。
-5. 复制基准 bundle、候选补丁与 `/grading` 素材（期限 30 秒），把素材设为只读并以被测用户验证写入失败（期限 10 秒）。
-6. 在容器内克隆 bundle，检出固定提交并核对 `git rev-parse HEAD`。
+5. 复制基准 bundle、候选补丁与 `/grading` 素材（期限 30 秒），以 root 递归移除素材写权限（`chmod -R a-w`），再以被测用户验证写入失败、且素材目录内不存在可写路径（期限 10 秒）。
+6. 在容器内克隆 bundle，检出固定提交并核对 `git rev-parse HEAD`；只有一致时才把实际检出 SHA 写入 `environment.baselineSha`。
 7. 应用补丁；无法应用退出 `1`，记录 `patch-apply`（`outcome=failed`，不执行检查）。
 8. 把 `grading.resultsPath` 代入 `entrypoint` 的 `{results}` 后执行评分命令，并从同一路径读取结果。评分入口必须退出 `0`；非零退出即使结果完整也退出 `2`，记录 `grading-incomplete`/`entrypoint-nonzero`，保留原始结果但不形成候选结论。
 9. 全部检查执行且通过退出 `0`；全部执行且有失败退出 `1`。
@@ -107,7 +107,7 @@ outcome: failed
 
 阶段错误时 `outcome: error` 并输出 `stage: <stage>`、`code: <code>` 与 `error: <message>`。任务未解析时显示 `task: unknown` 与 `checks: (none)`；任务已解析但检查未执行时各项显示 `not-run`。补丁阶段失败输出 `outcome: failed`、`stage: patch-scope|patch-apply` 与对应 `code`，不显示为 `error`。
 
-同一记录目录使用排他锁；锁冲突时后启动进程以 `internal`/`record-lock-conflict` 退出 `2`，不写记录。
+同一记录目录使用排他锁；锁冲突时后启动进程写入一条 `internal`/`record-lock-conflict` 空评分记录（`task`、`candidate` 可为 null，`checks` 为空，未尝试清理）并退出 `2`；该记录本身无法写入时退出 `70`。
 
 ## 5. `rpatchtrial regrade`
 

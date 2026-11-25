@@ -79,11 +79,11 @@ rpatchtrial grade --task <task.json> (--candidate <patch-file> | --baseline)
 Behavior:
 
 1. Parse and validate the task input; failure exits `2` and records `task-input` (`task` and `checks` are empty when the task cannot be parsed).
-2. Validate that the baseline commit exists and is referenced, the image digest and platform, and the grading materials digest; failure exits `2` with `task-input` or `environment`.
-3. Check the patch scope; an out-of-scope patch exits `1` and records `patch-scope` (`outcome=failed`, no checks executed).
+2. Validate that the baseline commit exists and is referenced, clone the `git bundle --all` on the host and prove the fixed commit checks out (a commit the bundle cannot carry is `task-input`/`baseline-unreachable`), then the image digest and platform and the grading materials digest; all of this happens before any container exists, and failure exits `2` with `task-input` or `environment`.
+3. Check the patch scope; an out-of-scope patch exits `1` and records `patch-scope` (`outcome=failed`, no checks executed). After the patch is applied, the actually changed worktree paths (including untracked and ignored new files) are re-checked with `git status`, and a remaining out-of-scope path is still `patch-scope`/`path-not-allowed`.
 4. Start the container with `--pull=never --platform linux/amd64` (10-second deadline) and probe `/workspace/.ready` and write access as the task user (10-second deadline).
-5. Copy the baseline bundle, candidate patch and `/grading` materials (30-second deadline), make the materials read-only, and verify write rejection as the task user (10-second deadline).
-6. Clone the bundle inside the container, check out the fixed commit and verify `git rev-parse HEAD`.
+5. Copy the baseline bundle, candidate patch and `/grading` materials (30-second deadline), remove write permission recursively as root (`chmod -R a-w`), then verify as the task user that writes are rejected and no path inside the materials is writable (10-second deadline).
+6. Clone the bundle inside the container, check out the fixed commit and verify `git rev-parse HEAD`; `environment.baselineSha` is written only when the resolved SHA matches.
 7. Apply the patch; a patch that cannot apply exits `1` and records `patch-apply` (`outcome=failed`, no checks executed).
 8. Substitute `grading.resultsPath` for `{results}` in `entrypoint`, run the grading command and read results from the same path. The grading entrypoint must exit `0`; a non-zero exit exits `2` with `grading-incomplete`/`entrypoint-nonzero` even when complete results exist, keeping the raw results but producing no candidate verdict.
 9. Exit `0` when every check ran and passed; exit `1` when every check ran and at least one failed.
@@ -107,7 +107,7 @@ outcome: failed
 
 On a stage error the summary shows `outcome: error` plus `stage: <stage>`, `code: <code>` and `error: <message>`. An unparsed task shows `task: unknown` and `checks: (none)`; a parsed task with unexecuted checks shows `not-run` per check. Patch-stage failures show `outcome: failed`, `stage: patch-scope|patch-apply` and the matching `code`; they never appear as `error`.
 
-A records directory uses an exclusive lock; on conflict the later process exits `2` with `internal`/`record-lock-conflict` and writes no record.
+A records directory uses an exclusive lock; on conflict the later process writes an empty-score `internal`/`record-lock-conflict` record (`task` and `candidate` may be null, `checks` empty, cleanup not attempted) and exits `2`; it exits `70` only when that record cannot be written.
 
 ## 5. `rpatchtrial regrade`
 
