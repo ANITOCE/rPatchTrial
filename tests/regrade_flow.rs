@@ -248,6 +248,26 @@ fn lock_conflict_records_internal_with_the_parent_record() {
     assert_eq!(outcome.record.environment.container_id, None);
 }
 
+#[test]
+fn lock_conflict_without_a_usable_parent_still_writes_a_record() {
+    let fixture = TaskFixture::new();
+    let records = fixture.records_dir();
+    fs::create_dir_all(&records).expect("records dir");
+    fs::write(records.join(".lock"), "pid=1\n").expect("lock file");
+    let missing = fixture.root.join("missing-record");
+
+    let outcome = run_regrade(&regrade_request(&fixture, &missing), &FakeRunner::ready());
+    assert_written(&outcome);
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.record.kind, RecordKind::Grade);
+    assert_eq!(outcome.record.parent_record_id, None);
+    assert_eq!(
+        stage_of(&outcome),
+        (Some(Stage::Internal), Some(ErrorCode::RecordLockConflict))
+    );
+    assert!(outcome.record.checks.is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // CLI usage
 // ---------------------------------------------------------------------------

@@ -195,6 +195,7 @@ fn record_id_hint(record_dir: &Path) -> Option<String> {
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty() && name != "." && name != "..")
+        .filter(|name| ids::parse_record_id(name).is_some())
 }
 
 /// Writes the `internal`/`record-lock-conflict` record FR-021 requires when
@@ -202,12 +203,12 @@ fn record_id_hint(record_dir: &Path) -> Option<String> {
 ///
 /// The record carries no score: `task`, `candidate` and `checks` are empty,
 /// `config` is null and cleanup was not attempted. A regrade record needs a
-/// non-empty `parentRecordId`; when the caller supplied no usable record path
-/// the conflict cannot be recorded and the lock error is returned unchanged.
+/// non-empty `parentRecordId`; if the caller supplied no usable record path,
+/// the conflict is recorded with `kind=grade` rather than dropping the record.
 #[allow(clippy::too_many_arguments)]
 fn lock_conflict_outcome(
     records_dir: &Path,
-    kind: RecordKind,
+    mut kind: RecordKind,
     parent_record_id: Option<String>,
     error: &StageError,
     created_at: String,
@@ -215,11 +216,7 @@ fn lock_conflict_outcome(
     started: Instant,
 ) -> Result<GradeOutcome> {
     if kind == RecordKind::Regrade && parent_record_id.is_none() {
-        return Err(StageError::new(
-            Stage::Internal,
-            ErrorCode::RecordLockConflict,
-            error.message.clone(),
-        ));
+        kind = RecordKind::Grade;
     }
     let record_id = ids::new_record_id(UNKNOWN_TASK_ID)?;
     let dir = record::record_dir(records_dir, &record_id);
