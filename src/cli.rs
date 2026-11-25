@@ -10,7 +10,10 @@ use clap::{Args, Parser, Subcommand};
 use crate::docker::{ContainerRunner, ImageInspect};
 use crate::error::{ErrorCode, Result, Stage, StageError};
 use crate::gitrepo;
-use crate::grading::{grade, image_carries_digest, CandidateInput, GradeRequest};
+use crate::grading::{
+    grade, image_carries_digest, regrade, CandidateInput, GradeOutcome, GradeRequest,
+    RegradeRequest,
+};
 use crate::record::{GradeRecord, Outcome};
 use crate::task::{self, TaskRecord};
 
@@ -205,22 +208,7 @@ fn run_grade(args: &GradeArgs, runner: &dyn ContainerRunner) -> CommandOutput {
     };
 
     match grade(&request, runner) {
-        Ok(outcome) => {
-            let mut stderr = warnings(&outcome.record);
-            let stdout = if args.json {
-                match outcome.record.to_json_pretty() {
-                    Ok(json) => json,
-                    Err(error) => return fatal(&error, &mut stderr),
-                }
-            } else {
-                render_summary(&outcome.record, &outcome.record_dir)
-            };
-            CommandOutput {
-                exit_code: outcome.exit_code,
-                stdout,
-                stderr,
-            }
-        }
+        Ok(outcome) => finished(outcome, args.json),
         Err(error) => {
             let mut stderr = String::new();
             fatal(&error, &mut stderr)
@@ -228,9 +216,15 @@ fn run_grade(args: &GradeArgs, runner: &dyn ContainerRunner) -> CommandOutput {
     }
 }
 
-fn run_regrade(args: &RegradeArgs, _runner: &dyn ContainerRunner) -> CommandOutput {
+fn run_regrade(args: &RegradeArgs, runner: &dyn ContainerRunner) -> CommandOutput {
     if args.record.as_os_str().is_empty() {
         return usage("--record must not be empty");
+    }
+    if args.records_dir.as_os_str().is_empty() {
+        return usage("--records-dir must not be empty");
+    }
+    if args.timeout == Some(0) {
+        return usage("--timeout must be a positive number of seconds");
     }
     if args.expect_baseline.is_empty()
         || args.expect_image.is_empty()
@@ -238,10 +232,37 @@ fn run_regrade(args: &RegradeArgs, _runner: &dyn ContainerRunner) -> CommandOutp
     {
         return usage("--expect-baseline, --expect-image and --expect-tests must not be empty");
     }
+    let request = RegradeRequest {
+        record_dir: args.record.clone(),
+        expect_baseline: args.expect_baseline.clone(),
+        expect_image: args.expect_image.clone(),
+        expect_tests: args.expect_tests.clone(),
+        records_dir: args.records_dir.clone(),
+        timeout_seconds: args.timeout,
+    };
+    match regrade(&request, runner) {
+        Ok(outcome) => finished(outcome, args.json),
+        Err(error) => {
+            let mut stderr = String::new();
+            fatal(&error, &mut stderr)
+        }
+    }
+}
+
+fn finished(outcome: GradeOutcome, json: bool) -> CommandOutput {
+    let mut stderr = warnings(&outcome.record);
+    let stdout = if json {
+        match outcome.record.to_json_pretty() {
+            Ok(json) => json,
+            Err(error) => return fatal(&error, &mut stderr),
+        }
+    } else {
+        render_summary(&outcome.record, &outcome.record_dir)
+    };
     CommandOutput {
-        exit_code: EXIT_ERROR,
-        stdout: String::new(),
-        stderr: "error: regrade is not implemented yet (US3)\n".to_string(),
+        exit_code: outcome.exit_code,
+        stdout,
+        stderr,
     }
 }
 
@@ -452,6 +473,9 @@ fn render_summary(record: &GradeRecord, record_dir: &Path) -> String {
 
     let mut out = String::new();
     let _ = writeln!(out, "record: {}", record_dir.display());
+    if let Some(parent) = &record.parent_record_id {
+        let _ = writeln!(out, "parent: {parent}");
+    }
     match &record.task {
         Some(task) => {
             let _ = writeln!(out, "task: {} {}", task.task_id, task.task_version);

@@ -446,7 +446,11 @@ fn absolute_path(path: &Path) -> Result<PathBuf> {
         })
 }
 
-fn resolve_against(base_dir: &Path, value: &str) -> PathBuf {
+/// Resolves a task-relative path against an explicit base directory.
+///
+/// `grade` anchors on the parsing task file, `regrade` on the recorded
+/// `taskSource.baseDir`; both must use the same resolution.
+pub fn resolve_against(base_dir: &Path, value: &str) -> PathBuf {
     let path = Path::new(value);
     if path.is_absolute() {
         path.to_path_buf()

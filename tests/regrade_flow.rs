@@ -685,9 +685,10 @@ fn image_and_materials_problems_are_regrade_input() {
         ErrorCode::ImagePlatformMismatch,
     );
 
+    let request = regrade_request(&fixture, &graded.record_dir);
     fs::remove_dir_all(&fixture.materials).expect("remove materials");
     assert_regrade_input(
-        &regrade(&fixture, &graded.record_dir),
+        &run_regrade(&request, &runner(&fixture)),
         &graded,
         ErrorCode::TestsDigestMismatch,
     );
@@ -697,10 +698,11 @@ fn image_and_materials_problems_are_regrade_input() {
 fn tampered_materials_are_regrade_input() {
     let fixture = TaskFixture::new();
     let graded = grade_patch(&fixture);
+    let request = regrade_request(&fixture, &graded.record_dir);
     fs::write(fixture.materials.join("extra.py"), "print('extra')\n").expect("add material");
 
     assert_regrade_input(
-        &regrade(&fixture, &graded.record_dir),
+        &run_regrade(&request, &runner(&fixture)),
         &graded,
         ErrorCode::TestsDigestMismatch,
     );

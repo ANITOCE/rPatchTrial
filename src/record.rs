@@ -227,7 +227,27 @@ pub struct GradeRecord {
     pub parent_record_id: Option<String>,
 }
 
+impl TaskSource {
+    /// Both the task file and the base directory are absolute.
+    pub fn is_absolute(&self) -> bool {
+        Path::new(&self.file).is_absolute() && Path::new(&self.base_dir).is_absolute()
+    }
+}
+
 impl TaskSnapshot {
+    /// The six identity fields regrade compares.
+    ///
+    /// `imageReference` is excluded: the image digest pins the identity and the
+    /// reference is only a lookup hint, matching `data-model.md` §6.
+    pub fn same_identity_as(&self, other: &TaskSnapshot) -> bool {
+        self.task_id == other.task_id
+            && self.task_version == other.task_version
+            && self.baseline_commit == other.baseline_commit
+            && self.image_digest == other.image_digest
+            && self.image_platform == other.image_platform
+            && self.tests_digest == other.tests_digest
+    }
+
     /// Copies the seven identity fields out of a task.
     pub fn from_task(task: &TaskRecord) -> Self {
         Self {
@@ -261,6 +281,24 @@ impl Candidate {
             sha256: Some(sha256.into()),
             bytes: Some(bytes),
         }
+    }
+
+    /// `kind: patch` whose recorded size and SHA-256 match `bytes`.
+    pub fn matches_bytes(&self, bytes: &[u8]) -> bool {
+        match (self.sha256.as_deref(), self.bytes) {
+            (Some(sha256), Some(size)) => {
+                size == bytes.len() as u64 && sha256 == digest::sha256_digest(bytes)
+            }
+            _ => false,
+        }
+    }
+
+    /// `kind: baseline` with every patch field null.
+    pub fn is_baseline_without_patch(&self) -> bool {
+        self.kind == CandidateKind::Baseline
+            && self.file_name.is_none()
+            && self.sha256.is_none()
+            && self.bytes.is_none()
     }
 }
 

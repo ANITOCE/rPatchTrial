@@ -18,8 +18,8 @@ use crate::gitrepo;
 use crate::ids;
 use crate::patch;
 use crate::record::{
-    self, Artifacts, Candidate, CheckResult, CheckStatus, Config, EnvironmentFacts, GradeRecord,
-    Outcome, RecordError, RecordKind, Timing,
+    self, Artifacts, Candidate, CandidateKind, CheckResult, CheckStatus, Config, EnvironmentFacts,
+    GradeRecord, Outcome, RecordError, RecordKind, TaskSnapshot, Timing,
 };
 use crate::task::{self, CheckKind, ExpectedCheck, TaskRecord, RESULTS_PLACEHOLDER};
 
@@ -71,13 +71,626 @@ pub struct RegradeRequest {
     pub timeout_seconds: Option<u64>,
 }
 
+/// Facts retained on a `regrade-input` record.
+///
+/// The task snapshot is only carried once `task.json` parsed successfully:
+/// records with `task=null` must have empty `checks`.
+struct RegradeEvidence {
+    parent_record_id: Option<String>,
+    task_source: Option<record::TaskSource>,
+    task: Option<TaskSnapshot>,
+    candidate: Option<Candidate>,
+    checks: Vec<CheckResult>,
+    timeout_seconds: Option<u64>,
+}
+
+impl RegradeEvidence {
+    fn empty() -> Self {
+        Self {
+            parent_record_id: None,
+            task_source: None,
+            task: None,
+            candidate: None,
+            checks: Vec::new(),
+            timeout_seconds: None,
+        }
+    }
+
+    fn from_parent(parent: &GradeRecord) -> Self {
+        Self {
+            parent_record_id: Some(parent.record_id.clone()),
+            task_source: parent
+                .task_source
+                .clone()
+                .filter(record::TaskSource::is_absolute),
+            task: None,
+            candidate: parent.candidate.clone(),
+            checks: Vec::new(),
+            timeout_seconds: None,
+        }
+    }
+
+    fn with_snapshot(mut self, task: &TaskRecord, timeout_seconds: u64) -> Self {
+        self.task = Some(TaskSnapshot::from_task(task));
+        self.checks = unexecuted_checks(&task.expected_checks);
+        self.timeout_seconds = Some(timeout_seconds);
+        self
+    }
+}
+
+fn regrade_error(code: ErrorCode, message: impl Into<String>) -> StageError {
+    StageError::new(Stage::RegradeInput, code, message)
+}
+
+fn record_id_component(task: Option<&TaskSnapshot>) -> &str {
+    task.map(|snapshot| snapshot.task_id.as_str())
+        .filter(|id| {
+            !id.is_empty() && *id != "." && *id != ".." && !id.contains('/') && !id.contains('\\')
+        })
+        .unwrap_or(UNKNOWN_TASK_ID)
+}
+
+/// Writes the `regrade-input`/`environment` record for a rejected regrade.
+#[allow(clippy::too_many_arguments)]
+fn fail_regrade(
+    evidence: RegradeEvidence,
+    error: StageError,
+    records_dir: &Path,
+    created_at: String,
+    started_at: SystemTime,
+    started: Instant,
+) -> Result<GradeOutcome> {
+    let task_id = record_id_component(evidence.task.as_ref()).to_string();
+    let record_id = ids::new_record_id(&task_id)?;
+    let dir = record::record_dir(records_dir, &record_id);
+    let mut record = base_record(record_id, created_at);
+    record.kind = RecordKind::Regrade;
+    record.parent_record_id = evidence.parent_record_id;
+    record.task_source = evidence.task_source;
+    record.task = evidence.task;
+    record.candidate = evidence.candidate;
+    record.checks = evidence.checks;
+    record.config = match evidence.timeout_seconds {
+        Some(seconds) => Config::seconds(seconds),
+        None => Config::unresolved(),
+    };
+    apply_failure(&mut record, &error);
+    complete(record, &dir, Vec::new(), started_at, started)
+}
+
+/// Verifies the fixed inputs in contract order before a container exists.
+fn map_regrade_preflight(error: StageError) -> StageError {
+    if error.stage == Stage::TaskInput {
+        StageError {
+            stage: Stage::RegradeInput,
+            code: error.code,
+            message: error.message,
+        }
+    } else {
+        regrade_error(
+            ErrorCode::PathUnresolved,
+            format!("baseline repository cannot be verified: {}", error.message),
+        )
+    }
+}
+
 /// Regrades a saved record with operator-provided expectations.
-pub fn regrade(_request: &RegradeRequest, _runner: &dyn ContainerRunner) -> Result<GradeOutcome> {
-    Err(StageError::new(
-        Stage::Internal,
-        ErrorCode::Internal,
-        "regrade is not implemented yet",
-    ))
+///
+/// Preconditions are checked in `data-model.md` §6 order with no container:
+/// record identity, `taskSource`, the stored task snapshot, the candidate
+/// snapshot, the operator expectations and finally the fixed inputs. Any
+/// failure is a `regrade-input` error except an unavailable Docker daemon,
+/// which is an `environment` error.
+pub fn regrade(request: &RegradeRequest, runner: &dyn ContainerRunner) -> Result<GradeOutcome> {
+    let started_at = SystemTime::now();
+    let started = Instant::now();
+    let created_at = ids::format_utc(started_at);
+    let _lock = record::lock_record_dir(&request.records_dir)?;
+
+    let parent = match record::read_record(&request.record_dir) {
+        Ok(parent) => parent,
+        Err(error) => {
+            return fail_regrade(
+                RegradeEvidence::empty(),
+                error,
+                &request.records_dir,
+                created_at,
+                started_at,
+                started,
+            );
+        }
+    };
+
+    if parent.schema_version != 1 {
+        return fail_regrade(
+            RegradeEvidence::empty(),
+            regrade_error(
+                ErrorCode::RecordUnreadable,
+                format!(
+                    "record.json schemaVersion must be 1, found {}",
+                    parent.schema_version
+                ),
+            ),
+            &request.records_dir,
+            created_at,
+            started_at,
+            started,
+        );
+    }
+
+    if let Some(parent_id) = &parent.parent_record_id {
+        if parent_id.is_empty() || parent.kind == RecordKind::Grade {
+            return fail_regrade(
+                RegradeEvidence::from_parent(&parent),
+                regrade_error(
+                    ErrorCode::RecordUnreadable,
+                    "record has an invalid parentRecordId for its kind",
+                ),
+                &request.records_dir,
+                created_at,
+                started_at,
+                started,
+            );
+        }
+    }
+
+    if let Err(violation) = parent.verify_dir(&request.record_dir) {
+        return fail_regrade(
+            RegradeEvidence::from_parent(&parent),
+            regrade_error(ErrorCode::RecordIdMismatch, violation.to_string()),
+            &request.records_dir,
+            created_at,
+            started_at,
+            started,
+        );
+    }
+
+    let evidence = RegradeEvidence::from_parent(&parent);
+
+    let source = match parent.task_source.clone() {
+        Some(source) => source,
+        None => {
+            return fail_regrade(
+                evidence,
+                regrade_error(ErrorCode::TaskSourceMissing, "record has no taskSource"),
+                &request.records_dir,
+                created_at,
+                started_at,
+                started,
+            );
+        }
+    };
+    if !source.is_absolute() {
+        return fail_regrade(
+            evidence,
+            regrade_error(
+                ErrorCode::TaskSourceMissing,
+                "taskSource.file and taskSource.baseDir must be absolute",
+            ),
+            &request.records_dir,
+            created_at,
+            started_at,
+            started,
+        );
+    }
+    let Some(source_digest) = source.digest.clone() else {
+        return fail_regrade(
+            evidence,
+            regrade_error(
+                ErrorCode::TaskSourceMissing,
+                "taskSource.digest must be recorded to verify the task snapshot",
+            ),
+            &request.records_dir,
+            created_at,
+            started_at,
+            started,
+        );
+    };
+    let base_dir = PathBuf::from(&source.base_dir);
+    if !base_dir.is_dir() {
+        return fail_regrade(
+            evidence,
+            regrade_error(
+                ErrorCode::PathUnresolved,
+                format!(
+                    "taskSource.baseDir {} is not an existing directory",
+                    base_dir.display()
+                ),
+            ),
+            &request.records_dir,
+            created_at,
+            started_at,
+            started,
+        );
+    }
+
+    let snapshot_path = request.record_dir.join(TASK_SNAPSHOT_ARTIFACT);
+    let snapshot_bytes = match fs::read(&snapshot_path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return fail_regrade(
+                evidence,
+                regrade_error(
+                    ErrorCode::SnapshotMissing,
+                    format!("cannot read {}: {error}", snapshot_path.display()),
+                ),
+                &request.records_dir,
+                created_at,
+                started_at,
+                started,
+            );
+        }
+    };
+    let actual_snapshot_digest = digest::sha256_digest(&snapshot_bytes);
+    if actual_snapshot_digest != source_digest {
+        return fail_regrade(
+            evidence,
+            regrade_error(
+                ErrorCode::SnapshotDigestMismatch,
+                format!(
+                    "task snapshot digest {actual_snapshot_digest} does not match {source_digest}"
+                ),
+            ),
+            &request.records_dir,
+            created_at,
+            started_at,
+            started,
+        );
+    }
+    let parsed = match task::parse_task(&snapshot_bytes)
+        .and_then(|task| task.validate_structure().map(|()| task))
+    {
+        Ok(task) => task,
+        Err(error) => {
+            return fail_regrade(
+                evidence,
+                regrade_error(
+                    ErrorCode::SnapshotDigestMismatch,
+                    format!(
+                        "task snapshot does not describe a valid task: {}",
+                        error.message
+                    ),
+                ),
+                &request.records_dir,
+                created_at,
+                started_at,
+                started,
+            );
+        }
+    };
+
+    let snapshot = TaskSnapshot::from_task(&parsed);
+    let matches_parent = parent
+        .task
+        .as_ref()
+        .is_some_and(|recorded| recorded.same_identity_as(&snapshot));
+    if !matches_parent {
+        return fail_regrade(
+            evidence,
+            regrade_error(
+                ErrorCode::SnapshotMismatch,
+                "task snapshot identity does not match record.task",
+            ),
+            &request.records_dir,
+            created_at,
+            started_at,
+            started,
+        );
+    }
+
+    let effective_timeout = request
+        .timeout_seconds
+        .unwrap_or(parsed.timeouts.grading_seconds);
+    let evidence = evidence.with_snapshot(&parsed, effective_timeout);
+
+    let candidate = match parent.candidate.clone() {
+        Some(candidate) => candidate,
+        None => {
+            return fail_regrade(
+                evidence,
+                regrade_error(
+                    ErrorCode::CandidateMissing,
+                    "record has no candidate snapshot to reuse",
+                ),
+                &request.records_dir,
+                created_at,
+                started_at,
+                started,
+            );
+        }
+    };
+    let candidate_state = match candidate.kind {
+        CandidateKind::Patch => {
+            let artifact = parent
+                .artifacts
+                .patch
+                .as_deref()
+                .filter(|name| !name.is_empty());
+            let Some(artifact) = artifact else {
+                return fail_regrade(
+                    evidence,
+                    regrade_error(
+                        ErrorCode::CandidateMissing,
+                        "record has no candidate.patch artifact",
+                    ),
+                    &request.records_dir,
+                    created_at,
+                    started_at,
+                    started,
+                );
+            };
+            let path = request.record_dir.join(artifact);
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return fail_regrade(
+                        evidence,
+                        regrade_error(
+                            ErrorCode::CandidateMissing,
+                            format!("cannot read {}: {error}", path.display()),
+                        ),
+                        &request.records_dir,
+                        created_at,
+                        started_at,
+                        started,
+                    );
+                }
+            };
+            if candidate.sha256.is_none() || candidate.bytes.is_none() {
+                return fail_regrade(
+                    evidence,
+                    regrade_error(
+                        ErrorCode::CandidateMissing,
+                        "patch candidate has no recorded size or digest",
+                    ),
+                    &request.records_dir,
+                    created_at,
+                    started_at,
+                    started,
+                );
+            }
+            if !candidate.matches_bytes(&bytes) {
+                return fail_regrade(
+                    evidence,
+                    regrade_error(
+                        ErrorCode::CandidateMismatch,
+                        format!("candidate snapshot {artifact} does not match its size and sha256"),
+                    ),
+                    &request.records_dir,
+                    created_at,
+                    started_at,
+                    started,
+                );
+            }
+            CandidateState::Patch { path, bytes }
+        }
+        CandidateKind::Baseline => {
+            if !candidate.is_baseline_without_patch()
+                || parent.artifacts.patch.is_some()
+                || request.record_dir.join(PATCH_ARTIFACT).exists()
+            {
+                return fail_regrade(
+                    evidence,
+                    regrade_error(
+                        ErrorCode::CandidateMismatch,
+                        "baseline candidates must not carry a patch snapshot",
+                    ),
+                    &request.records_dir,
+                    created_at,
+                    started_at,
+                    started,
+                );
+            }
+            CandidateState::Baseline
+        }
+    };
+
+    for (expected, recorded, flag) in [
+        (
+            request.expect_baseline.as_str(),
+            snapshot.baseline_commit.as_str(),
+            "--expect-baseline",
+        ),
+        (
+            request.expect_image.as_str(),
+            snapshot.image_digest.as_str(),
+            "--expect-image",
+        ),
+        (
+            request.expect_tests.as_str(),
+            snapshot.tests_digest.as_str(),
+            "--expect-tests",
+        ),
+    ] {
+        if expected != recorded {
+            return fail_regrade(
+                evidence,
+                regrade_error(
+                    ErrorCode::ExpectationMismatch,
+                    format!("{flag} {expected} does not match the record's {recorded}"),
+                ),
+                &request.records_dir,
+                created_at,
+                started_at,
+                started,
+            );
+        }
+    }
+
+    let repository = task::resolve_against(&base_dir, &parsed.baseline.repository);
+    let materials_dir = task::resolve_against(&base_dir, &parsed.grading.materials_dir);
+
+    if let Err(error) = gitrepo::verify_baseline(&repository, &parsed.baseline.commit) {
+        return fail_regrade(
+            evidence,
+            map_regrade_preflight(error),
+            &request.records_dir,
+            created_at,
+            started_at,
+            started,
+        );
+    }
+
+    let docker_environment = runner.environment();
+    if docker_environment.server_version.is_none() {
+        return fail_regrade(
+            evidence,
+            StageError::new(
+                Stage::Environment,
+                ErrorCode::DockerUnavailable,
+                "the Docker daemon is unavailable",
+            ),
+            &request.records_dir,
+            created_at,
+            started_at,
+            started,
+        );
+    }
+
+    let image = match runner.inspect_image(&parsed.image.reference) {
+        Ok(image) => image,
+        Err(failure) => {
+            return fail_regrade(
+                evidence,
+                regrade_error(
+                    ErrorCode::ImageMissing,
+                    format!(
+                        "local image {} is unavailable: {failure:?}",
+                        parsed.image.reference
+                    ),
+                ),
+                &request.records_dir,
+                created_at,
+                started_at,
+                started,
+            );
+        }
+    };
+    if !image_carries_digest(&image, &parsed.image.digest) {
+        return fail_regrade(
+            evidence,
+            regrade_error(
+                ErrorCode::ImageMissing,
+                format!(
+                    "local image {} does not carry {}",
+                    parsed.image.reference, parsed.image.digest
+                ),
+            ),
+            &request.records_dir,
+            created_at,
+            started_at,
+            started,
+        );
+    }
+    if image.platform != parsed.image.platform {
+        return fail_regrade(
+            evidence,
+            regrade_error(
+                ErrorCode::ImagePlatformMismatch,
+                format!(
+                    "local image platform {} does not match {}",
+                    image.platform, parsed.image.platform
+                ),
+            ),
+            &request.records_dir,
+            created_at,
+            started_at,
+            started,
+        );
+    }
+
+    if !materials_dir.is_dir() {
+        return fail_regrade(
+            evidence,
+            regrade_error(
+                ErrorCode::TestsDigestMismatch,
+                format!(
+                    "grading materials directory {} is missing",
+                    materials_dir.display()
+                ),
+            ),
+            &request.records_dir,
+            created_at,
+            started_at,
+            started,
+        );
+    }
+    match digest::materials_digest(&materials_dir) {
+        Ok(actual) if actual == parsed.grading.tests_digest => {}
+        Ok(actual) => {
+            return fail_regrade(
+                evidence,
+                regrade_error(
+                    ErrorCode::TestsDigestMismatch,
+                    format!(
+                        "grading materials digest {actual} does not match {}",
+                        parsed.grading.tests_digest
+                    ),
+                ),
+                &request.records_dir,
+                created_at,
+                started_at,
+                started,
+            );
+        }
+        Err(error) => {
+            return fail_regrade(
+                evidence,
+                regrade_error(
+                    ErrorCode::TestsDigestMismatch,
+                    format!("cannot verify grading materials: {}", error.message),
+                ),
+                &request.records_dir,
+                created_at,
+                started_at,
+                started,
+            );
+        }
+    }
+
+    let record_id = ids::new_record_id(&parsed.task_id)?;
+    let record_dir = record::record_dir(&request.records_dir, &record_id);
+    let mut record = base_record(record_id, created_at);
+    record.kind = RecordKind::Regrade;
+    record.parent_record_id = Some(parent.record_id.clone());
+    record.task_source = Some(source);
+    record.task = Some(snapshot);
+    record.candidate = Some(candidate);
+    record.config = Config::seconds(effective_timeout);
+    record.checks = unexecuted_checks(&parsed.expected_checks);
+
+    let mut files = vec![PendingArtifact::evidence(
+        TASK_SNAPSHOT_ARTIFACT,
+        snapshot_bytes,
+    )];
+    if let CandidateState::Patch { bytes, .. } = &candidate_state {
+        files.push(PendingArtifact::new(
+            PATCH_ARTIFACT,
+            ArtifactField::Patch,
+            bytes.clone(),
+        ));
+        if let Err(error) = patch::check_patch_scope(bytes, &parsed.allowed_paths) {
+            apply_failure(&mut record, &error);
+            return complete(record, &record_dir, files, started_at, started);
+        }
+    }
+
+    run_grading(
+        record,
+        &record_dir,
+        files,
+        GradingRun {
+            task: &parsed,
+            repository: &repository,
+            materials_dir: &materials_dir,
+            candidate: &candidate_state,
+            image,
+            timeout_override: request.timeout_seconds,
+        },
+        started_at,
+        started,
+        runner,
+    )
 }
 
 /// Runs one grade end to end.
@@ -184,6 +797,51 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
         }
     }
 
+    run_grading(
+        record,
+        &record_dir,
+        files,
+        GradingRun {
+            task: &task,
+            repository: &loaded.paths.repository,
+            materials_dir: &loaded.paths.materials_dir,
+            candidate: &candidate_state,
+            image,
+            timeout_override: request.timeout_seconds,
+        },
+        started_at,
+        started,
+        runner,
+    )
+}
+
+struct GradingRun<'a> {
+    task: &'a TaskRecord,
+    repository: &'a Path,
+    materials_dir: &'a Path,
+    candidate: &'a CandidateState,
+    image: docker::ImageInspect,
+    timeout_override: Option<u64>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_grading(
+    mut record: GradeRecord,
+    record_dir: &Path,
+    mut files: Vec<PendingArtifact>,
+    run: GradingRun<'_>,
+    started_at: SystemTime,
+    started: Instant,
+    runner: &dyn ContainerRunner,
+) -> Result<GradeOutcome> {
+    let GradingRun {
+        task,
+        repository,
+        materials_dir,
+        candidate,
+        image,
+        timeout_override,
+    } = run;
     record.environment.image_id = Some(image.id);
     record.environment.image_platform = Some(image.platform);
     record.environment.baseline_sha = Some(task.baseline.commit.clone());
@@ -196,7 +854,7 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
         Ok(container) => container,
         Err(failure) => {
             apply_failure(&mut record, &docker::start_error(failure));
-            return complete(record, &record_dir, files, started_at, started);
+            return complete(record, record_dir, files, started_at, started);
         }
     };
     record.environment.container_id = Some(container.0.clone());
@@ -207,14 +865,7 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
         docker::timeout_for(TimeoutPhase::Readiness),
     ) {
         return fail_container(
-            record,
-            &record_dir,
-            files,
-            started_at,
-            started,
-            runner,
-            &container,
-            error,
+            record, record_dir, files, started_at, started, runner, &container, error,
         );
     }
 
@@ -222,93 +873,44 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
         Ok(staging) => staging,
         Err(error) => {
             return fail_container(
-                record,
-                &record_dir,
-                files,
-                started_at,
-                started,
-                runner,
-                &container,
-                error,
+                record, record_dir, files, started_at, started, runner, &container, error,
             )
         }
     };
     let bundle = staging.path().join("baseline.bundle");
-    if let Err(error) = gitrepo::create_bundle(&loaded.paths.repository, &bundle) {
+    if let Err(error) = gitrepo::create_bundle(repository, &bundle) {
         return fail_container(
-            record,
-            &record_dir,
-            files,
-            started_at,
-            started,
-            runner,
-            &container,
-            error,
+            record, record_dir, files, started_at, started, runner, &container, error,
         );
     }
 
-    if let Err(error) = copy_inputs(
-        runner,
-        &container,
-        &loaded.paths.materials_dir,
-        &bundle,
-        &candidate_state,
-    ) {
+    if let Err(error) = copy_inputs(runner, &container, materials_dir, &bundle, candidate) {
         return fail_container(
-            record,
-            &record_dir,
-            files,
-            started_at,
-            started,
-            runner,
-            &container,
-            error,
+            record, record_dir, files, started_at, started, runner, &container, error,
         );
     }
 
     if let Err(error) = docker::verify_materials_readonly(runner, &container) {
         return fail_container(
-            record,
-            &record_dir,
-            files,
-            started_at,
-            started,
-            runner,
-            &container,
-            error,
+            record, record_dir, files, started_at, started, runner, &container, error,
         );
     }
 
-    if let Err(error) = checkout_baseline(runner, &container, &task) {
+    if let Err(error) = checkout_baseline(runner, &container, task) {
         return fail_container(
-            record,
-            &record_dir,
-            files,
-            started_at,
-            started,
-            runner,
-            &container,
-            error,
+            record, record_dir, files, started_at, started, runner, &container, error,
         );
     }
 
-    if matches!(candidate_state, CandidateState::Patch { .. }) {
-        if let Err(error) = apply_patch(runner, &container, &task) {
+    if matches!(candidate, CandidateState::Patch { .. }) {
+        if let Err(error) = apply_patch(runner, &container, task) {
             return fail_container(
-                record,
-                &record_dir,
-                files,
-                started_at,
-                started,
-                runner,
-                &container,
-                error,
+                record, record_dir, files, started_at, started, runner, &container, error,
             );
         }
     }
 
-    let grading_timeout =
-        docker::grading_timeout(task.timeouts.grading_seconds, request.timeout_seconds);
+    let grading_timeout = docker::grading_timeout(task.timeouts.grading_seconds, timeout_override);
     let command = substitute_results(&task.grading.entrypoint, &task.grading.results_path);
     let execution = match runner.exec(&container, &command, grading_timeout) {
         Ok(output) => output,
@@ -322,14 +924,7 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
                 ),
             );
             return fail_container(
-                record,
-                &record_dir,
-                files,
-                started_at,
-                started,
-                runner,
-                &container,
-                error,
+                record, record_dir, files, started_at, started, runner, &container, error,
             );
         }
         Err(failure) => {
@@ -339,14 +934,7 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
                 format!("grading entrypoint could not run: {failure:?}"),
             );
             return fail_container(
-                record,
-                &record_dir,
-                files,
-                started_at,
-                started,
-                runner,
-                &container,
-                error,
+                record, record_dir, files, started_at, started, runner, &container, error,
             );
         }
     };
@@ -383,14 +971,7 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
             format!("grading entrypoint exited {}", execution.status),
         );
         return fail_container(
-            record,
-            &record_dir,
-            files,
-            started_at,
-            started,
-            runner,
-            &container,
-            error,
+            record, record_dir, files, started_at, started, runner, &container, error,
         );
     }
 
@@ -400,14 +981,7 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
             record.checks = Vec::new();
             let error = docker::result_read_error(failure);
             return fail_container(
-                record,
-                &record_dir,
-                files,
-                started_at,
-                started,
-                runner,
-                &container,
-                error,
+                record, record_dir, files, started_at, started, runner, &container, error,
             );
         }
     };
@@ -425,14 +999,7 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
 
     if let Some(error) = failure {
         return fail_container(
-            record,
-            &record_dir,
-            files,
-            started_at,
-            started,
-            runner,
-            &container,
-            error,
+            record, record_dir, files, started_at, started, runner, &container, error,
         );
     }
 
@@ -447,14 +1014,7 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
             "grading results did not cover every expected check",
         );
         return fail_container(
-            record,
-            &record_dir,
-            files,
-            started_at,
-            started,
-            runner,
-            &container,
-            error,
+            record, record_dir, files, started_at, started, runner, &container, error,
         );
     }
 
@@ -472,7 +1032,7 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
 
     let cleanup = CleanupResult::from_remove(runner.remove(&container));
     docker::apply_cleanup(&mut record, &cleanup);
-    complete(record, &record_dir, files, started_at, started)
+    complete(record, record_dir, files, started_at, started)
 }
 
 /// One parsed line of the grader's result file.
