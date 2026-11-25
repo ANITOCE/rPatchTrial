@@ -218,20 +218,24 @@ pub fn regrade(request: &RegradeRequest, runner: &dyn ContainerRunner) -> Result
         );
     }
 
-    if let Some(parent_id) = &parent.parent_record_id {
-        if parent_id.is_empty() || parent.kind == RecordKind::Grade {
-            return fail_regrade(
-                RegradeEvidence::from_parent(&parent),
-                regrade_error(
-                    ErrorCode::RecordUnreadable,
-                    "record has an invalid parentRecordId for its kind",
-                ),
-                &request.records_dir,
-                created_at,
-                started_at,
-                started,
-            );
-        }
+    let invalid_parent = match (&parent.kind, &parent.parent_record_id) {
+        (RecordKind::Grade, Some(_)) => true,
+        (RecordKind::Grade, None) => false,
+        (RecordKind::Regrade, Some(parent_id)) => parent_id.is_empty(),
+        (RecordKind::Regrade, None) => parent.stage != Some(Stage::RegradeInput),
+    };
+    if invalid_parent {
+        return fail_regrade(
+            RegradeEvidence::from_parent(&parent),
+            regrade_error(
+                ErrorCode::RecordUnreadable,
+                "record has an invalid parentRecordId for its kind",
+            ),
+            &request.records_dir,
+            created_at,
+            started_at,
+            started,
+        );
     }
 
     if let Err(violation) = parent.verify_dir(&request.record_dir) {

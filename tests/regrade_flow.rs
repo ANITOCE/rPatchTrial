@@ -817,6 +817,21 @@ fn parent_record_id_constraints_are_enforced() {
         stage_of(&outcome),
         (Some(Stage::RegradeInput), Some(ErrorCode::RecordUnreadable))
     );
+
+    let regrade_without_parent = tampered(
+        &fixture,
+        &graded.record_dir,
+        "regrade-parent-missing",
+        |value| {
+            value["kind"] = json!("regrade");
+        },
+    );
+    let outcome = regrade(&fixture, &regrade_without_parent);
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (Some(Stage::RegradeInput), Some(ErrorCode::RecordUnreadable))
+    );
 }
 
 #[test]
