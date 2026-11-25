@@ -451,6 +451,33 @@ fn entrypoint_nonzero_keeps_complete_results_but_gives_no_verdict() {
 }
 
 #[test]
+fn cleanup_failure_only_adds_warnings() {
+    let fixture = TaskFixture::new();
+    let runner = FakeRunner {
+        failure: Some(FakeFailure::Cleanup),
+        ..fake_runner(&fixture.commit, &results_all_pass())
+    };
+
+    let outcome = grading::grade(&fixture.baseline_request(), &runner)
+        .expect("cleanup failure still writes a record");
+    assert_written(&outcome);
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.record.outcome, Outcome::Passed);
+    assert_eq!(outcome.record.stage, None);
+    assert!(outcome.record.cleanup.attempted);
+    assert_eq!(outcome.record.cleanup.container_removed, Some(false));
+    assert!(
+        !outcome.record.warnings.is_empty(),
+        "failed removal must add a warning"
+    );
+    assert!(outcome
+        .record
+        .checks
+        .iter()
+        .all(|check| check.executed && check.status == Some(CheckStatus::Pass)));
+}
+
+#[test]
 fn entrypoint_nonzero_wins_over_result_read_failure() {
     let fixture = TaskFixture::new();
     let runner = FakeRunner {
