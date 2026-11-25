@@ -50,7 +50,7 @@ pub fn parse_patch_paths(bytes: &[u8]) -> Result<Vec<String>> {
             in_hunk = false;
             let mut tokens = rest.split_whitespace();
             for token in [tokens.next(), tokens.next()].into_iter().flatten() {
-                push_path(token, &mut paths, &mut seen);
+                push_path(token, true, &mut paths, &mut seen);
             }
         } else if line.starts_with("@@") {
             in_hunk = true;
@@ -62,14 +62,14 @@ pub fn parse_patch_paths(bytes: &[u8]) -> Result<Vec<String>> {
                 .split('\t')
                 .next()
                 .unwrap_or("");
-            push_path(value, &mut paths, &mut seen);
+            push_path(value, true, &mut paths, &mut seen);
         } else if let Some(value) = line
             .strip_prefix("rename from ")
             .or_else(|| line.strip_prefix("rename to "))
             .or_else(|| line.strip_prefix("copy from "))
             .or_else(|| line.strip_prefix("copy to "))
         {
-            push_path(value, &mut paths, &mut seen);
+            push_path(value, false, &mut paths, &mut seen);
         }
     }
     Ok(paths)
@@ -101,15 +101,19 @@ pub fn check_patch_scope(patch: &[u8], allowed: &[String]) -> Result<()> {
     validate_scope(&paths, allowed)
 }
 
-fn push_path(token: &str, paths: &mut Vec<String>, seen: &mut HashSet<String>) {
+fn push_path(token: &str, diff_prefix: bool, paths: &mut Vec<String>, seen: &mut HashSet<String>) {
     let token = token.trim_matches('"');
     if token == "/dev/null" {
         return;
     }
-    let stripped = token
-        .strip_prefix("a/")
-        .or_else(|| token.strip_prefix("b/"))
-        .unwrap_or(token);
+    let stripped = if diff_prefix {
+        token
+            .strip_prefix("a/")
+            .or_else(|| token.strip_prefix("b/"))
+            .unwrap_or(token)
+    } else {
+        token
+    };
     if stripped.is_empty() {
         return;
     }

@@ -5,9 +5,12 @@
 //! `specs/001-fixed-task-grading/quickstart.md`:
 //! `<YYYYMMDDTHHMMSSZ>-<taskId>-<6 hex>`.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::error::{ErrorCode, Result, Stage, StageError};
+
+static RECORD_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Formats an instant as second-precision RFC 3339 UTC.
 ///
@@ -116,8 +119,10 @@ pub fn new_record_id(task_id: &str) -> Result<String> {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or(0);
+    let counter = RECORD_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
     hasher.update(nanos.to_le_bytes());
     hasher.update(std::process::id().to_le_bytes());
+    hasher.update(counter.to_le_bytes());
     hasher.update(task_id.as_bytes());
     let hash = hasher.finalize();
     format_record_id(SystemTime::now(), task_id, [hash[0], hash[1], hash[2]])
