@@ -317,6 +317,7 @@ pub trait ContainerRunner {
         &self,
         container: &ContainerId,
         command: &[String],
+        timeout: Duration,
     ) -> std::result::Result<ExecOutput, CommandFailure>;
 
     fn read_file(
@@ -620,6 +621,7 @@ impl ContainerRunner for FakeRunner {
         &self,
         _container: &ContainerId,
         command: &[String],
+        _timeout: Duration,
     ) -> std::result::Result<ExecOutput, CommandFailure> {
         let joined = command.join(" ");
         let reply = self
@@ -665,14 +667,13 @@ impl ContainerRunner for FakeRunner {
 
 /// Docker CLI implementation of [`ContainerRunner`].
 ///
-/// Every child process is bounded by the deadline for its phase; a timed-out
-/// child is killed before the failure is reported.
+/// Every child process is bounded by the deadline handed in by the caller; a
+/// timed-out child is killed before the failure is reported.
 #[derive(Debug, Clone)]
 pub struct DockerCli {
     pub binary: String,
     pub workspace: String,
     pub grading_root: String,
-    pub grading_timeout: Duration,
 }
 
 impl DockerCli {
@@ -681,7 +682,6 @@ impl DockerCli {
             binary: "docker".to_string(),
             workspace: WORKSPACE_ROOT.to_string(),
             grading_root: GRADING_ROOT.to_string(),
-            grading_timeout: Duration::from_secs(600),
         }
     }
 
@@ -692,11 +692,6 @@ impl DockerCli {
 
     pub fn with_workspace(mut self, workspace: impl Into<String>) -> Self {
         self.workspace = workspace.into();
-        self
-    }
-
-    pub fn with_grading_timeout(mut self, timeout: Duration) -> Self {
-        self.grading_timeout = timeout;
         self
     }
 
@@ -953,8 +948,9 @@ impl ContainerRunner for DockerCli {
         &self,
         container: &ContainerId,
         command: &[String],
+        timeout: Duration,
     ) -> std::result::Result<ExecOutput, CommandFailure> {
-        self.exec_with_timeout(container, command, self.grading_timeout)
+        self.exec_with_timeout(container, command, timeout)
     }
 
     fn read_file(
