@@ -412,6 +412,62 @@ pub struct FakeRunner {
     /// When `true`, writing into [`GRADING_ROOT`] succeeds (a contract breach).
     pub materials_writable: bool,
     pub failure: Option<FakeFailure>,
+    /// Container identifier handed out by [`ContainerRunner::start`].
+    pub container_id: String,
+    /// Bytes served by [`ContainerRunner::read_file`].
+    pub result_bytes: Vec<u8>,
+    /// Replies for [`ContainerRunner::exec`], matched on the joined command.
+    pub exec_script: Vec<FakeExec>,
+}
+
+/// One scripted [`ContainerRunner::exec`] reply.
+///
+/// The first entry whose `contains` substring appears in the space-joined
+/// command wins. Unmatched commands exit 0 with empty output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeExec {
+    pub contains: String,
+    pub status: i32,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
+}
+
+impl FakeExec {
+    /// Exit 0 with no output.
+    pub fn success(contains: impl Into<String>) -> Self {
+        Self {
+            contains: contains.into(),
+            status: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: false,
+        }
+    }
+
+    /// Exit 0 with `stdout`.
+    pub fn stdout(contains: impl Into<String>, stdout: impl Into<String>) -> Self {
+        Self {
+            stdout: stdout.into(),
+            ..Self::success(contains)
+        }
+    }
+
+    /// Exit with `status`.
+    pub fn status(contains: impl Into<String>, status: i32) -> Self {
+        Self {
+            status,
+            ..Self::success(contains)
+        }
+    }
+
+    /// Command exceeded its deadline and was killed.
+    pub fn timed_out(contains: impl Into<String>) -> Self {
+        Self {
+            timed_out: true,
+            ..Self::success(contains)
+        }
+    }
 }
 
 /// Scripted failure point for [`FakeRunner`].
@@ -434,6 +490,9 @@ impl FakeRunner {
             workspace_writable: true,
             materials_writable: false,
             failure: None,
+            container_id: "fake-container".to_string(),
+            result_bytes: Vec::new(),
+            exec_script: Vec::new(),
         }
     }
 
@@ -473,6 +532,24 @@ impl FakeRunner {
         self.image = Some(image);
         self
     }
+
+    /// Overrides the container identifier returned by `start`.
+    pub fn with_container_id(mut self, container_id: impl Into<String>) -> Self {
+        self.container_id = container_id.into();
+        self
+    }
+
+    /// Sets the bytes served by `read_file`.
+    pub fn with_result_bytes(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.result_bytes = bytes.into();
+        self
+    }
+
+    /// Appends a scripted `exec` reply.
+    pub fn with_exec(mut self, reply: FakeExec) -> Self {
+        self.exec_script.push(reply);
+        self
+    }
 }
 
 impl Default for FakeRunner {
@@ -500,7 +577,7 @@ impl ContainerRunner for FakeRunner {
     fn start(&self, _spec: &ContainerSpec) -> std::result::Result<ContainerId, CommandFailure> {
         match self.failure {
             Some(FakeFailure::Start) => Err(CommandFailure::TimedOut),
-            _ => Ok(ContainerId("fake-container".to_string())),
+            _ => Ok(ContainerId(self.container_id.clone())),
         }
     }
 
@@ -542,13 +619,26 @@ impl ContainerRunner for FakeRunner {
     fn exec(
         &self,
         _container: &ContainerId,
-        _command: &[String],
+        command: &[String],
     ) -> std::result::Result<ExecOutput, CommandFailure> {
-        Ok(ExecOutput {
-            status: 0,
-            stdout: String::new(),
-            stderr: String::new(),
-        })
+        let joined = command.join(" ");
+        let reply = self
+            .exec_script
+            .iter()
+            .find(|reply| joined.contains(&reply.contains));
+        match reply {
+            Some(reply) if reply.timed_out => Err(CommandFailure::TimedOut),
+            Some(reply) => Ok(ExecOutput {
+                status: reply.status,
+                stdout: reply.stdout.clone(),
+                stderr: reply.stderr.clone(),
+            }),
+            None => Ok(ExecOutput {
+                status: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+            }),
+        }
     }
 
     fn read_file(
@@ -558,7 +648,7 @@ impl ContainerRunner for FakeRunner {
     ) -> std::result::Result<Vec<u8>, CommandFailure> {
         match self.failure {
             Some(FakeFailure::ResultRead) => Err(CommandFailure::TimedOut),
-            _ => Ok(Vec::new()),
+            _ => Ok(self.result_bytes.clone()),
         }
     }
 

@@ -1,0 +1,815 @@
+//! T015: end-to-end grading flow driven by [`FakeRunner`].
+//!
+//! Covers early records, patch failures, container/environment failures,
+//! deadlines, result alignment, cleanup and independent runs without touching
+//! a real Docker engine.
+
+mod common;
+
+use std::fs;
+use std::path::Path;
+
+use common::{
+    fake_runner, fake_runner_with_container, results_all_pass, results_with_failure, TaskFixture,
+    APPLICABLE_PATCH, BLANK_PATCH, NOT_APPLICABLE_PATCH, OUT_OF_SCOPE_PATCH,
+};
+use rpatchtrial::docker::{FakeFailure, FakeRunner, ImageInspect, PLATFORM_LINUX_AMD64};
+use rpatchtrial::error::{ErrorCode, Stage};
+use rpatchtrial::grading::{self, GradeOutcome};
+use rpatchtrial::record::{self, CandidateKind, CheckStatus, Cleanup, Outcome};
+use rpatchtrial::task;
+
+fn assert_written(outcome: &GradeOutcome) {
+    assert_eq!(
+        outcome.record.validate(),
+        Ok(()),
+        "record must satisfy the contract rules"
+    );
+    let stored = record::read_record(&outcome.record_dir).expect("record.json must be readable");
+    assert_eq!(stored, outcome.record, "record.json must round-trip");
+    assert_eq!(
+        outcome
+            .record_dir
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned()),
+        Some(outcome.record.record_id.clone()),
+        "record directory leaf must equal recordId"
+    );
+}
+
+fn stage_of(outcome: &GradeOutcome) -> (Option<Stage>, Option<ErrorCode>, i32) {
+    (
+        outcome.record.stage,
+        outcome.record.error.as_ref().and_then(|error| error.code),
+        outcome.exit_code,
+    )
+}
+
+fn unexecuted(record: &rpatchtrial::record::GradeRecord) -> bool {
+    !record.checks.is_empty() && record.checks.iter().all(|check| !check.executed)
+}
+
+fn with_failure(base: FakeRunner, failure: FakeFailure) -> FakeRunner {
+    FakeRunner {
+        failure: Some(failure),
+        ..base
+    }
+}
+
+#[test]
+fn early_task_parse_error_records_without_task_or_checks() {
+    let fixture = TaskFixture::new();
+    fixture.write_task_raw("{ this is not json");
+
+    let outcome = grading::grade(&fixture.baseline_request(), &FakeRunner::ready())
+        .expect("a parse failure still writes a record");
+    assert_written(&outcome);
+
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(
+        stage_of(&outcome),
+        (Some(Stage::TaskInput), Some(ErrorCode::TaskParse), 2)
+    );
+    assert!(outcome.record.task.is_none());
+    assert!(outcome.record.checks.is_empty());
+    assert!(
+        outcome.record.task_source.is_some(),
+        "taskSource stays available when the file can be read"
+    );
+    assert_eq!(outcome.record.outcome, Outcome::Error);
+    assert_eq!(outcome.record.cleanup, Cleanup::not_attempted());
+    assert_eq!(outcome.record.environment.image_id, None);
+    assert_eq!(outcome.record.environment.baseline_sha, None);
+    assert_eq!(outcome.record.environment.container_id, None);
+    assert_eq!(outcome.record.config.timeout_seconds, None);
+}
+
+#[test]
+fn task_schema_errors_are_task_input() {
+    let fixture = TaskFixture::new();
+    let mut value = fixture.task_value();
+    value["image"]["platform"] = serde_json::json!("linux/arm64");
+    fixture.write_task_json(&value);
+
+    let outcome = grading::grade(&fixture.baseline_request(), &FakeRunner::ready())
+        .expect("a schema failure still writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (Some(Stage::TaskInput), Some(ErrorCode::TaskSchema), 2)
+    );
+    assert!(outcome.record.task.is_none());
+    assert!(outcome.record.checks.is_empty());
+    assert_eq!(outcome.record.cleanup, Cleanup::not_attempted());
+}
+
+#[test]
+fn parsed_task_input_failures_keep_unexecuted_checks() {
+    let fixture = TaskFixture::new();
+
+    let mut missing_commit = fixture.task_value();
+    missing_commit["baseline"]["commit"] = serde_json::json!("0".repeat(40));
+    fixture.write_task_json(&missing_commit);
+    let outcome = grading::grade(&fixture.baseline_request(), &FakeRunner::ready())
+        .expect("baseline failure writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (Some(Stage::TaskInput), Some(ErrorCode::BaselineMissing), 2)
+    );
+    assert!(outcome.record.task.is_some());
+    assert!(unexecuted(&outcome.record));
+    assert_eq!(
+        outcome.record.environment.container_id, None,
+        "no container may exist for a baseline failure"
+    );
+    assert_eq!(outcome.record.cleanup, Cleanup::not_attempted());
+    assert_eq!(outcome.record.config.timeout_seconds, Some(600));
+
+    let mut bad_digest = fixture.task_value();
+    bad_digest["grading"]["testsDigest"] = serde_json::json!(common::digest('c'));
+    fixture.write_task_json(&bad_digest);
+    let outcome = grading::grade(&fixture.baseline_request(), &FakeRunner::ready())
+        .expect("materials failure writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (
+            Some(Stage::TaskInput),
+            Some(ErrorCode::TestsDigestMismatch),
+            2
+        )
+    );
+    assert!(unexecuted(&outcome.record));
+}
+
+#[test]
+fn internal_baseline_probe_failures_still_write_a_record() {
+    let fixture = TaskFixture::new();
+    fs::create_dir_all(fixture.root.join("not-a-repo")).expect("directory");
+    let mut value = fixture.task_value();
+    value["baseline"]["repository"] = serde_json::json!("not-a-repo");
+    fixture.write_task_json(&value);
+
+    let outcome = grading::grade(&fixture.baseline_request(), &FakeRunner::ready())
+        .expect("internal failures write a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (Some(Stage::Internal), Some(ErrorCode::Internal), 2)
+    );
+    assert!(outcome.record.task.is_some());
+    assert!(unexecuted(&outcome.record));
+    assert_eq!(outcome.record.cleanup, Cleanup::not_attempted());
+}
+
+#[test]
+fn patch_scope_failure_is_failed_exit_one_without_executed_checks() {
+    let fixture = TaskFixture::new();
+    let patch = fixture.write_patch("out-of-scope.patch", OUT_OF_SCOPE_PATCH);
+
+    let outcome = grading::grade(
+        &fixture.patch_request(&patch),
+        &fake_runner(&fixture.commit, ""),
+    )
+    .expect("scope failure writes a record");
+    assert_written(&outcome);
+
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(
+        stage_of(&outcome),
+        (Some(Stage::PatchScope), Some(ErrorCode::PathNotAllowed), 1)
+    );
+    assert_eq!(outcome.record.outcome, Outcome::Failed);
+    assert!(unexecuted(&outcome.record));
+    assert_eq!(
+        outcome
+            .record
+            .candidate
+            .as_ref()
+            .map(|candidate| candidate.kind),
+        Some(CandidateKind::Patch)
+    );
+    assert_eq!(
+        outcome.record.environment.container_id, None,
+        "scope is checked before any container work"
+    );
+    assert_eq!(outcome.record.environment.image_id, None);
+    assert_eq!(outcome.record.environment.baseline_sha, None);
+    assert_eq!(outcome.record.cleanup, Cleanup::not_attempted());
+}
+
+#[test]
+fn patch_apply_failure_is_failed_exit_one_and_cleans_up() {
+    let fixture = TaskFixture::new();
+    let patch = fixture.write_patch("not-applicable.patch", NOT_APPLICABLE_PATCH);
+    let runner = fake_runner(&fixture.commit, "")
+        .with_exec(rpatchtrial::docker::FakeExec::status("apply", 1));
+
+    let outcome = grading::grade(&fixture.patch_request(&patch), &runner)
+        .expect("apply failure writes a record");
+    assert_written(&outcome);
+
+    assert_eq!(outcome.exit_code, 1);
+    assert_eq!(
+        stage_of(&outcome),
+        (
+            Some(Stage::PatchApply),
+            Some(ErrorCode::PatchApplyFailed),
+            1
+        )
+    );
+    assert_eq!(outcome.record.outcome, Outcome::Failed);
+    assert!(unexecuted(&outcome.record));
+    assert!(outcome.record.cleanup.attempted);
+    assert_eq!(outcome.record.cleanup.container_removed, Some(true));
+    assert_eq!(
+        outcome.record.environment.container_id.as_deref(),
+        Some("fake-container")
+    );
+}
+
+#[test]
+fn container_start_failure_is_environment_without_cleanup() {
+    let fixture = TaskFixture::new();
+    let runner = FakeRunner::failing(FakeFailure::Start);
+
+    let outcome = grading::grade(&fixture.baseline_request(), &runner)
+        .expect("start failure writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (
+            Some(Stage::Environment),
+            Some(ErrorCode::ContainerStartFailed),
+            2
+        )
+    );
+    assert!(unexecuted(&outcome.record));
+    assert_eq!(outcome.record.cleanup, Cleanup::not_attempted());
+    assert_eq!(outcome.record.environment.container_id, None);
+}
+
+#[test]
+fn readiness_failure_is_environment_and_cleans_up() {
+    let fixture = TaskFixture::new();
+    let runner = with_failure(fake_runner(&fixture.commit, ""), FakeFailure::Readiness);
+
+    let outcome = grading::grade(&fixture.baseline_request(), &runner)
+        .expect("readiness failure writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (
+            Some(Stage::Environment),
+            Some(ErrorCode::ReadinessTimeout),
+            2
+        )
+    );
+    assert!(unexecuted(&outcome.record));
+    assert!(outcome.record.cleanup.attempted);
+    assert_eq!(outcome.record.cleanup.container_removed, Some(true));
+    assert_eq!(
+        outcome.record.environment.container_id.as_deref(),
+        Some("fake-container")
+    );
+}
+
+#[test]
+fn materials_failures_are_environment_and_clean_up() {
+    let fixture = TaskFixture::new();
+
+    let writable = FakeRunner {
+        materials_writable: true,
+        ..fake_runner(&fixture.commit, "")
+    };
+    let outcome = grading::grade(&fixture.baseline_request(), &writable)
+        .expect("read-only failure writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (
+            Some(Stage::Environment),
+            Some(ErrorCode::MaterialsNotReadonly),
+            2
+        )
+    );
+    assert_eq!(outcome.record.cleanup.container_removed, Some(true));
+
+    let copy_failure = with_failure(fake_runner(&fixture.commit, ""), FakeFailure::Copy);
+    let outcome = grading::grade(&fixture.baseline_request(), &copy_failure)
+        .expect("copy failure writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (
+            Some(Stage::Environment),
+            Some(ErrorCode::MaterialsCopyFailed),
+            2
+        )
+    );
+    assert!(unexecuted(&outcome.record));
+    assert_eq!(outcome.record.cleanup.container_removed, Some(true));
+}
+
+#[test]
+fn image_failures_are_environment_without_cleanup() {
+    let fixture = TaskFixture::new();
+
+    let mut missing = fake_runner(&fixture.commit, "");
+    missing.image = None;
+    let outcome = grading::grade(&fixture.baseline_request(), &missing)
+        .expect("missing image writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (
+            Some(Stage::Environment),
+            Some(ErrorCode::ImageUnavailable),
+            2
+        )
+    );
+    assert_eq!(outcome.record.cleanup, Cleanup::not_attempted());
+
+    let mismatched = fake_runner(&fixture.commit, "").with_image(ImageInspect {
+        id: common::digest('1'),
+        repo_digests: vec![format!("rust@{}", fixture.image_digest)],
+        platform: "linux/arm64".to_string(),
+    });
+    let outcome = grading::grade(&fixture.baseline_request(), &mismatched)
+        .expect("platform mismatch writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (
+            Some(Stage::Environment),
+            Some(ErrorCode::ImagePlatformMismatch),
+            2
+        )
+    );
+    assert_eq!(outcome.record.cleanup, Cleanup::not_attempted());
+}
+
+#[test]
+fn baseline_checkout_mismatch_is_environment() {
+    let fixture = TaskFixture::new();
+    let runner = fake_runner(&"0".repeat(40), "");
+
+    let outcome = grading::grade(&fixture.baseline_request(), &runner)
+        .expect("checkout mismatch writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (
+            Some(Stage::Environment),
+            Some(ErrorCode::BaselineCheckoutMismatch),
+            2
+        )
+    );
+    assert_eq!(outcome.record.cleanup.container_removed, Some(true));
+}
+
+#[test]
+fn result_read_timeout_is_grading_incomplete() {
+    let fixture = TaskFixture::new();
+    let runner = with_failure(fake_runner(&fixture.commit, ""), FakeFailure::ResultRead);
+
+    let outcome =
+        grading::grade(&fixture.baseline_request(), &runner).expect("read timeout writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (
+            Some(Stage::GradingIncomplete),
+            Some(ErrorCode::ResultReadTimeout),
+            2
+        )
+    );
+    assert!(outcome.record.checks.is_empty());
+    assert_eq!(outcome.record.cleanup.container_removed, Some(true));
+}
+
+#[test]
+fn grading_timeout_writes_record_with_override() {
+    let fixture = TaskFixture::new();
+    let runner = fake_runner(&fixture.commit, "")
+        .with_exec(rpatchtrial::docker::FakeExec::timed_out("run_checks.py"));
+    let mut request = fixture.baseline_request();
+    request.timeout_seconds = Some(42);
+
+    let outcome = grading::grade(&request, &runner).expect("timeout writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (Some(Stage::GradingTimeout), Some(ErrorCode::Timeout), 2)
+    );
+    assert!(unexecuted(&outcome.record));
+    assert_eq!(outcome.record.config.timeout_seconds, Some(42));
+    assert_eq!(outcome.record.cleanup.container_removed, Some(true));
+}
+
+#[test]
+fn entrypoint_nonzero_keeps_complete_results_but_gives_no_verdict() {
+    let fixture = TaskFixture::new();
+    let results = results_all_pass();
+    let runner = fake_runner(&fixture.commit, &results)
+        .with_exec(rpatchtrial::docker::FakeExec::status("run_checks.py", 7));
+
+    let outcome = grading::grade(&fixture.baseline_request(), &runner)
+        .expect("nonzero entrypoint writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (
+            Some(Stage::GradingIncomplete),
+            Some(ErrorCode::EntrypointNonzero),
+            2
+        )
+    );
+    assert_eq!(outcome.record.outcome, Outcome::Error);
+    assert_eq!(outcome.record.checks.len(), 3);
+    assert!(
+        outcome
+            .record
+            .checks
+            .iter()
+            .all(|check| check.executed && check.status == Some(CheckStatus::Pass)),
+        "complete results stay as raw evidence"
+    );
+    let results_path = outcome.record_dir.join(
+        outcome
+            .record
+            .artifacts
+            .results
+            .clone()
+            .expect("results artifact"),
+    );
+    assert_eq!(
+        fs::read_to_string(results_path).expect("results file"),
+        results
+    );
+}
+
+#[test]
+fn incomplete_result_sets_are_grading_incomplete() {
+    let fixture = TaskFixture::new();
+    let complete = results_all_pass();
+    let missing = complete.lines().take(2).collect::<Vec<_>>().join("\n") + "\n";
+    let duplicate = format!("{complete}{}\n", r#"{"id":"goal-5000","status":"pass"}"#);
+    let unknown = format!("{complete}{}\n", r#"{"id":"extra-check","status":"pass"}"#);
+    let reordered = [
+        r#"{"id":"regression-4999","status":"pass"}"#,
+        r#"{"id":"goal-5000","status":"pass"}"#,
+        r#"{"id":"regression-5001","status":"pass"}"#,
+    ]
+    .join("\n")
+        + "\n";
+    let malformed_status = [
+        r#"{"id":"goal-5000","status":"pass"}"#,
+        r#"{"id":"regression-4999","status":"maybe"}"#,
+        r#"{"id":"regression-5001","status":"pass"}"#,
+    ]
+    .join("\n")
+        + "\n";
+
+    let cases = [
+        ("missing", missing, ErrorCode::MissingCheck),
+        ("duplicate", duplicate, ErrorCode::DuplicateCheck),
+        ("unknown", unknown, ErrorCode::UnknownCheck),
+        ("order", reordered, ErrorCode::CheckOrderMismatch),
+        (
+            "malformed-status",
+            malformed_status,
+            ErrorCode::MalformedResult,
+        ),
+        (
+            "malformed-json",
+            "{\"id\":".to_string(),
+            ErrorCode::MalformedResult,
+        ),
+    ];
+
+    for (name, results, code) in cases {
+        let runner = fake_runner(&fixture.commit, &results);
+        let outcome = grading::grade(&fixture.baseline_request(), &runner)
+            .unwrap_or_else(|error| panic!("{name} must write a record: {error}"));
+        assert_written(&outcome);
+        assert_eq!(
+            stage_of(&outcome),
+            (Some(Stage::GradingIncomplete), Some(code), 2),
+            "unexpected outcome for {name}"
+        );
+        assert_eq!(
+            outcome.record.checks.len(),
+            3,
+            "{name} keeps expected shape"
+        );
+        assert_eq!(outcome.record.outcome, Outcome::Error);
+        assert_eq!(outcome.record.cleanup.container_removed, Some(true));
+    }
+
+    let runner = fake_runner(&fixture.commit, &results_all_pass());
+    let outcome = grading::grade(&fixture.baseline_request(), &runner).expect("written");
+    assert_eq!(outcome.record.outcome, Outcome::Passed);
+}
+
+#[test]
+fn passing_and_failing_verdicts_are_fully_evidenced() {
+    let fixture = TaskFixture::new();
+    let loaded = task::load_task(&fixture.task_file).expect("valid task");
+
+    let passing_runner =
+        fake_runner_with_container(&fixture.commit, &results_all_pass(), "container-pass");
+    let passing = grading::grade(&fixture.baseline_request(), &passing_runner)
+        .expect("passing grade writes a record");
+    assert_written(&passing);
+    assert_eq!(passing.exit_code, 0);
+    assert_eq!(passing.record.outcome, Outcome::Passed);
+    assert_eq!(passing.record.stage, None);
+    assert_eq!(passing.record.error, None);
+    assert_eq!(passing.record.validate_against_task(&loaded.task), Ok(()));
+    assert_eq!(passing.record.checks.len(), 3);
+    assert!(passing
+        .record
+        .checks
+        .iter()
+        .all(|check| check.executed && check.status == Some(CheckStatus::Pass)));
+    let expected_image_id = common::digest('8');
+    assert_eq!(
+        passing.record.environment.image_id.as_deref(),
+        Some(expected_image_id.as_str())
+    );
+    assert_eq!(
+        passing.record.environment.image_platform.as_deref(),
+        Some(PLATFORM_LINUX_AMD64)
+    );
+    assert_eq!(
+        passing.record.environment.baseline_sha.as_deref(),
+        Some(fixture.commit.as_str())
+    );
+    assert_eq!(
+        passing.record.environment.container_id.as_deref(),
+        Some("container-pass")
+    );
+    assert_eq!(passing.record.config.timeout_seconds, Some(600));
+    assert_eq!(passing.record.cleanup.container_removed, Some(true));
+    assert_eq!(passing.record.artifacts.dir, ".");
+    for artifact in [
+        passing.record.artifacts.results.clone(),
+        passing.record.artifacts.stdout.clone(),
+        passing.record.artifacts.stderr.clone(),
+    ] {
+        let name = artifact.expect("grading artifacts are named");
+        assert!(
+            passing.record_dir.join(&name).is_file(),
+            "{name} must exist"
+        );
+    }
+    assert!(passing.record_dir.join("task.json").is_file());
+
+    let failing_runner =
+        fake_runner_with_container(&fixture.commit, &results_with_failure(), "container-fail");
+    let failing = grading::grade(&fixture.baseline_request(), &failing_runner)
+        .expect("failing grade writes a record");
+    assert_written(&failing);
+    assert_eq!(failing.exit_code, 1);
+    assert_eq!(failing.record.outcome, Outcome::Failed);
+    assert_eq!(failing.record.stage, None);
+    assert_eq!(failing.record.error, None);
+    assert_eq!(
+        failing
+            .record
+            .checks
+            .iter()
+            .map(|check| check.status)
+            .collect::<Vec<_>>(),
+        vec![
+            Some(CheckStatus::Pass),
+            Some(CheckStatus::Fail),
+            Some(CheckStatus::Pass)
+        ]
+    );
+    assert_eq!(failing.record.validate_against_task(&loaded.task), Ok(()));
+}
+
+#[test]
+fn blank_patch_and_baseline_are_equivalent() {
+    let fixture = TaskFixture::new();
+    let blank = fixture.write_patch("blank.patch", BLANK_PATCH);
+
+    let baseline = grading::grade(
+        &fixture.baseline_request(),
+        &fake_runner(&fixture.commit, &results_all_pass()),
+    )
+    .expect("baseline writes a record");
+    let blank_patch = grading::grade(
+        &fixture.patch_request(&blank),
+        &fake_runner(&fixture.commit, &results_all_pass()),
+    )
+    .expect("blank patch writes a record");
+
+    assert_written(&baseline);
+    assert_written(&blank_patch);
+    assert_eq!(baseline.record.outcome, Outcome::Passed);
+    assert_eq!(blank_patch.record.outcome, Outcome::Passed);
+    for outcome in [&baseline, &blank_patch] {
+        let candidate = outcome.record.candidate.as_ref().expect("candidate");
+        assert_eq!(candidate.kind, CandidateKind::Baseline);
+        assert_eq!(candidate.file_name, None);
+        assert_eq!(candidate.sha256, None);
+        assert_eq!(candidate.bytes, None);
+        assert_eq!(outcome.record.artifacts.patch, None);
+    }
+    assert_eq!(baseline.record.checks, blank_patch.record.checks);
+}
+
+#[test]
+fn two_grades_use_distinct_containers_and_identical_inputs() {
+    let fixture = TaskFixture::new();
+    let first = grading::grade(
+        &fixture.baseline_request(),
+        &fake_runner_with_container(&fixture.commit, &results_all_pass(), "container-1"),
+    )
+    .expect("first grade");
+    let second = grading::grade(
+        &fixture.baseline_request(),
+        &fake_runner_with_container(&fixture.commit, &results_all_pass(), "container-2"),
+    )
+    .expect("second grade");
+    assert_written(&first);
+    assert_written(&second);
+
+    assert_ne!(first.record.record_id, second.record.record_id);
+    assert_ne!(first.record_dir, second.record_dir);
+    assert_eq!(
+        first.record.task.as_ref().map(|task| &task.baseline_commit),
+        second
+            .record
+            .task
+            .as_ref()
+            .map(|task| &task.baseline_commit)
+    );
+    assert_eq!(
+        first.record.task.as_ref().map(|task| &task.image_digest),
+        second.record.task.as_ref().map(|task| &task.image_digest)
+    );
+    assert_eq!(
+        first.record.task.as_ref().map(|task| &task.tests_digest),
+        second.record.task.as_ref().map(|task| &task.tests_digest)
+    );
+    assert_eq!(first.record.checks, second.record.checks);
+    assert_ne!(
+        first.record.environment.container_id,
+        second.record.environment.container_id
+    );
+}
+
+#[test]
+fn patch_candidate_is_snapshotted_in_the_record() {
+    let fixture = TaskFixture::new();
+    let patch = fixture.write_patch("applicable.patch", APPLICABLE_PATCH);
+    let outcome = grading::grade(
+        &fixture.patch_request(&patch),
+        &fake_runner(&fixture.commit, &results_all_pass()),
+    )
+    .expect("patch grade");
+    assert_written(&outcome);
+
+    let candidate = outcome.record.candidate.as_ref().expect("candidate");
+    assert_eq!(candidate.kind, CandidateKind::Patch);
+    assert_eq!(
+        candidate.bytes,
+        Some(fs::metadata(&patch).expect("patch metadata").len())
+    );
+    let snapshot = outcome.record_dir.join(
+        outcome
+            .record
+            .artifacts
+            .patch
+            .clone()
+            .expect("patch artifact"),
+    );
+    assert_eq!(
+        fs::read_to_string(snapshot).expect("candidate snapshot"),
+        APPLICABLE_PATCH
+    );
+    assert_eq!(
+        candidate.sha256.as_deref(),
+        Some(rpatchtrial::digest::sha256_digest(APPLICABLE_PATCH.as_bytes()).as_str())
+    );
+}
+
+#[test]
+fn result_alignment_reports_contract_codes() {
+    let fixture = TaskFixture::new();
+    let expected = task::load_task(&fixture.task_file)
+        .expect("valid task")
+        .task
+        .expected_checks;
+
+    let parsed = grading::parse_results(b"not json\n");
+    assert!(parsed.rows.is_empty());
+    assert_eq!(
+        parsed
+            .failure
+            .as_ref()
+            .map(|error| (error.stage, error.code)),
+        Some((Stage::GradingIncomplete, Some(ErrorCode::MalformedResult)))
+    );
+
+    let parsed = grading::parse_results(b"");
+    assert!(parsed.rows.is_empty());
+    assert_eq!(parsed.failure, None);
+
+    let raw = grading::parse_results(results_all_pass().as_bytes());
+    assert_eq!(raw.rows.len(), 3);
+    let alignment = grading::align_results(&expected, &raw.rows);
+    assert_eq!(alignment.failure, None);
+    assert_eq!(alignment.checks.len(), 3);
+
+    let duplicate = vec![
+        raw.rows[0].clone(),
+        raw.rows[1].clone(),
+        raw.rows[2].clone(),
+        raw.rows[0].clone(),
+    ];
+    assert_eq!(
+        grading::align_results(&expected, &duplicate)
+            .failure
+            .as_ref()
+            .and_then(|error| error.code),
+        Some(ErrorCode::DuplicateCheck)
+    );
+
+    let mut unknown = raw.rows.clone();
+    unknown.push(grading::RawCheckResult {
+        id: "extra-check".to_string(),
+        status: Some(CheckStatus::Pass),
+        detail: None,
+    });
+    assert_eq!(
+        grading::align_results(&expected, &unknown)
+            .failure
+            .as_ref()
+            .and_then(|error| error.code),
+        Some(ErrorCode::UnknownCheck)
+    );
+
+    let mut bad_status = raw.rows.clone();
+    bad_status[1].status = None;
+    assert_eq!(
+        grading::align_results(&expected, &bad_status)
+            .failure
+            .as_ref()
+            .and_then(|error| error.code),
+        Some(ErrorCode::MalformedResult)
+    );
+
+    let reordered = vec![
+        raw.rows[1].clone(),
+        raw.rows[0].clone(),
+        raw.rows[2].clone(),
+    ];
+    assert_eq!(
+        grading::align_results(&expected, &reordered)
+            .failure
+            .as_ref()
+            .and_then(|error| error.code),
+        Some(ErrorCode::CheckOrderMismatch)
+    );
+}
+
+#[test]
+fn record_lock_conflict_is_fatal() {
+    let fixture = TaskFixture::new();
+    let records = fixture.records_dir();
+    fs::create_dir_all(&records).expect("records dir");
+    fs::write(records.join(".lock"), "pid=1\n").expect("lock file");
+
+    let error = grading::grade(&fixture.baseline_request(), &FakeRunner::ready())
+        .expect_err("a locked records directory is fatal");
+    assert_eq!(
+        (error.stage, error.code),
+        (Stage::Internal, Some(ErrorCode::RecordLockConflict))
+    );
+}
+
+#[test]
+fn unwritable_record_directory_is_not_reported_as_a_record() {
+    let fixture = TaskFixture::new();
+    let blocker = fixture.root.join("blocked-records");
+    fs::write(&blocker, "not a directory").expect("blocker file");
+    let mut request = fixture.baseline_request();
+    request.records_dir = blocker;
+
+    let error = grading::grade(&request, &FakeRunner::ready())
+        .expect_err("an unwritable records directory is fatal");
+    assert_eq!(
+        (error.stage, error.code),
+        (Stage::Internal, Some(ErrorCode::Internal))
+    );
+    assert!(
+        !Path::new(&request.records_dir).is_dir(),
+        "the blocker must stay a file"
+    );
+}

@@ -2,10 +2,12 @@
 //!
 //! Mirrors `specs/001-fixed-task-grading/contracts/cli.md`.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
 
+use crate::docker::ContainerRunner;
 use crate::record::{GradeRecord, Outcome};
 
 /// Candidate passed and all checks passed.
@@ -44,15 +46,21 @@ pub enum Command {
 }
 
 #[derive(Debug, Args)]
+#[command(group(
+    clap::ArgGroup::new("candidate-source")
+        .required(true)
+        .multiple(false)
+        .args(["candidate", "baseline"])
+))]
 pub struct GradeArgs {
     /// Task record file.
     #[arg(long, value_name = "task.json")]
     pub task: PathBuf,
     /// Candidate patch file; blank content means baseline.
-    #[arg(long, value_name = "patch-file", group = "candidate")]
+    #[arg(long, value_name = "patch-file")]
     pub candidate: Option<PathBuf>,
     /// Grade the unmodified baseline.
-    #[arg(long, group = "candidate")]
+    #[arg(long)]
     pub baseline: bool,
     /// Records root directory.
     #[arg(long = "records-dir", value_name = "dir", default_value = DEFAULT_RECORDS_DIR)]
@@ -119,4 +127,70 @@ pub fn exit_code_for(record: &GradeRecord) -> i32 {
         Outcome::Failed => EXIT_FAILED,
         Outcome::Error => EXIT_ERROR,
     }
+}
+
+/// Text a command writes to stdout/stderr plus the process exit code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl CommandOutput {
+    fn empty(exit_code: i32) -> Self {
+        Self {
+            exit_code,
+            stdout: String::new(),
+            stderr: String::new(),
+        }
+    }
+}
+
+/// Parses `args` and runs the selected command against `runner`.
+///
+/// Help/version requests exit `0`; every other parser complaint exits `64`
+/// (`EXIT_USAGE`). The binary only has to forward the returned streams and
+/// exit code.
+pub fn run_args<I, T>(args: I, runner: &dyn ContainerRunner) -> CommandOutput
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let cli = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(error) => {
+            return match error.kind() {
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion => {
+                    CommandOutput {
+                        exit_code: EXIT_PASSED,
+                        stdout: error.to_string(),
+                        stderr: String::new(),
+                    }
+                }
+                _ => CommandOutput {
+                    exit_code: EXIT_USAGE,
+                    stdout: String::new(),
+                    stderr: error.to_string(),
+                },
+            };
+        }
+    };
+    match cli.command {
+        Command::Grade(args) => run_grade(&args, runner),
+        Command::Regrade(args) => run_regrade(&args, runner),
+        Command::Task(args) => run_task(&args, runner),
+    }
+}
+
+fn run_grade(_args: &GradeArgs, _runner: &dyn ContainerRunner) -> CommandOutput {
+    CommandOutput::empty(EXIT_ERROR)
+}
+
+fn run_regrade(_args: &RegradeArgs, _runner: &dyn ContainerRunner) -> CommandOutput {
+    CommandOutput::empty(EXIT_ERROR)
+}
+
+fn run_task(_args: &TaskArgs, _runner: &dyn ContainerRunner) -> CommandOutput {
+    CommandOutput::empty(EXIT_ERROR)
 }

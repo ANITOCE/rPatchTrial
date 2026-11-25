@@ -58,15 +58,37 @@ pub struct RawCheckResult {
     pub detail: Option<String>,
 }
 
+/// Parsed JSONL result file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedResults {
+    /// Rows read before any failure, in file order.
+    pub rows: Vec<RawCheckResult>,
+    /// `grading-incomplete` / `malformed-result` when a line could not be parsed.
+    pub failure: Option<StageError>,
+}
+
 /// Parses the JSONL result file.
 ///
-/// Invalid JSON or a missing `id` → `grading-incomplete` / `malformed-result`.
-pub fn parse_results(_bytes: &[u8]) -> Result<Vec<RawCheckResult>> {
-    Err(StageError::new(
-        Stage::Internal,
-        ErrorCode::Internal,
-        "result parsing is not implemented",
-    ))
+/// Blank lines are ignored. Invalid JSON or a missing `id` stops parsing and
+/// sets `failure` to `grading-incomplete` / `malformed-result`.
+pub fn parse_results(_bytes: &[u8]) -> ParsedResults {
+    ParsedResults {
+        rows: Vec::new(),
+        failure: Some(StageError::new(
+            Stage::Internal,
+            ErrorCode::Internal,
+            "result parsing is not implemented",
+        )),
+    }
+}
+
+/// Aligned checks plus the first inconsistency found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Alignment {
+    /// One entry per expected check, in expected order.
+    pub checks: Vec<CheckResult>,
+    /// `grading-incomplete` failure, if any.
+    pub failure: Option<StageError>,
 }
 
 /// Aligns parsed results with `expected`.
@@ -80,15 +102,15 @@ pub fn parse_results(_bytes: &[u8]) -> Result<Vec<RawCheckResult>> {
 /// The returned checks always follow `expected` order, with `kind` copied from
 /// the task (duplicate/unknown/order failures may return partially aligned
 /// results so the record can keep executed checks).
-pub fn align_results(
-    _expected: &[ExpectedCheck],
-    _actual: &[RawCheckResult],
-) -> Result<Vec<CheckResult>> {
-    Err(StageError::new(
-        Stage::Internal,
-        ErrorCode::Internal,
-        "result alignment is not implemented",
-    ))
+pub fn align_results(expected: &[ExpectedCheck], _actual: &[RawCheckResult]) -> Alignment {
+    Alignment {
+        checks: unexecuted_checks(expected),
+        failure: Some(StageError::new(
+            Stage::Internal,
+            ErrorCode::Internal,
+            "result alignment is not implemented",
+        )),
+    }
 }
 
 /// Convenience: builds a not-executed check list from `expected`.
