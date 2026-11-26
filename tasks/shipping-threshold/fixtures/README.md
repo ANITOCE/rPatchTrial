@@ -1,5 +1,7 @@
 # shipping-threshold 失败夹具
 
+[English](README.en.md)
+
 这些夹具用于验证 US1 的阶段区分与空评分规则。全部命令在仓库根目录执行，并假定已按 T021 生成样例仓库（`pwsh -File scripts/build-sample-repo.ps1`），因此每个夹具都有合法前置条件：任务文件可解析、基线提交与评分素材摘要匹配，只有目标字段或目标阶段被故意破坏。
 
 `task validate` 一列记录 `cargo run -- task validate --task <fixture>` 的预期退出码；`grade` 一列记录 `cargo run -- grade --task <fixture> ...` 的预期结论。

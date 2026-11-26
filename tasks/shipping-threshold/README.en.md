@@ -47,7 +47,7 @@ The baseline repository is rebuilt deterministically from `repo-src/` by [`scrip
 | [`patches/regression-candidate.patch`](patches/regression-candidate.patch) | A wrong fix that hard-codes `>= 4999` | `goal-5000` and `regression-5001` pass, `regression-4999` fails, `outcome: failed`, exit `1` |
 | [`fixtures/applicable.patch`](fixtures/applicable.patch) | Success-path fixture with the same content as the reference patch | All three checks `pass`, `outcome: passed`, exit `0` |
 
-The reference patch only changes the fee implementation; `test_shipping.py` is part of the baseline, fails on the baseline and passes once the reference patch is applied. The remaining failure fixtures (blank, non-applicable and out-of-scope patches plus task-stage fixtures) are described in [fixtures/README.md](fixtures/README.md).
+The reference patch only changes the fee implementation; `test_shipping.py` is part of the baseline, fails on the baseline and passes once the reference patch is applied. The remaining failure fixtures (blank, non-applicable and out-of-scope patches plus task-stage fixtures) are described in [fixtures/README.en.md](fixtures/README.en.md).
 
 ## 5. Directory contents
 
@@ -95,10 +95,10 @@ cargo run -- grade --task tasks/shipping-threshold/fixtures/task.bad-platform.js
 cargo run -- grade --task tasks/shipping-threshold/fixtures/task.malformed.json --baseline
 ```
 
-`blank.patch` is equivalent to `--baseline` and exits `1`; `not-applicable.patch` records `patch-apply`/`patch-apply-failed` and exits `1`; `out-of-scope.patch` records `patch-scope`/`path-not-allowed` and exits `1`; the task-stage fixtures record `environment`, `grading-timeout` and `grading-incomplete` respectively and exit `2`. Preconditions and target codes for each fixture are in [fixtures/README.md](fixtures/README.md).
+`blank.patch` is equivalent to `--baseline` and exits `1`; `not-applicable.patch` records `patch-apply`/`patch-apply-failed` and exits `1`; `out-of-scope.patch` records `patch-scope`/`path-not-allowed` and exits `1`; the task-stage fixtures record `environment`, `grading-timeout` and `grading-incomplete` respectively and exit `2`. Preconditions and target codes for each fixture are in [fixtures/README.en.md](fixtures/README.en.md).
 
 ## 7. Related documents
 
 - [Usage](../../docs/usage.en.md): arguments, exit codes, error codes and record fields for `grade`, `regrade` and `task validate`.
-- [Failure fixtures](fixtures/README.md): valid preconditions, target stages and codes for every fixture.
+- [Failure fixtures](fixtures/README.en.md): valid preconditions, target stages and codes for every fixture.
 - [Desensitized grade-record sample](../../examples/grade-record.sample.json): a passing reference-patch record.
