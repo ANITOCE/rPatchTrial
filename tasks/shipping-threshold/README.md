@@ -8,23 +8,22 @@
 
 `shipping.py` 计算购物车运费（单位：分）。业务规则：小计达到 `5000` 分（含）即免运费，低于门槛收取 `800` 分标准运费。
 
-基线实现用 `subtotal_cents > FREE_SHIPPING_THRESHOLD_CENTS` 判断，导致小计恰好为 `5000` 分时仍收 `800` 分。`repo-src/test_shipping.py` 把这一错误结果写成了开发测试断言。
+基线实现用 `subtotal_cents > FREE_SHIPPING_THRESHOLD_CENTS` 判断，导致小计恰好为 `5000` 分时仍收 `800` 分。`repo-src/test_shipping.py` 属于基线，已按业务规则断言 `5000` 分免运费，因此在基线上该开发测试失败。
 
 目标：
 
 - 修正 `shipping_fee_cents`，使小计等于门槛时免运费。
-- 同步修正 `test_shipping.py` 中记录旧行为的断言，使开发测试与业务规则一致。
-- 只允许修改 `shipping.py` 与 `test_shipping.py`。
+- 只修改实现文件 `shipping.py`；开发测试已按业务规则编写，无需修改。
 
 ## 2. 固定输入
 
 | 项 | 值 |
 | --- | --- |
 | `taskId` / `taskVersion` | `shipping-threshold` / `1.0.0` |
-| 基准提交 | `a5114df4c529e6504fe34147e5c93ec6400493b4` |
+| 基准提交 | `c1ee7f8237998c7008d629ca991e26b7b22b71b5` |
 | 评分镜像 | `rust:1.91.1@sha256:867f1d1162913c401378a8504fb17fe2032c760dc316448766f150a130204aad`（`linux/amd64`） |
 | 评分素材 | `grading/`，`testsDigest` 为 `sha256:71885da2f83c757cd71d3a4f41ad6989b679bfcee9188339bfa0923841db8ac8` |
-| 允许修改 | `shipping.py`、`test_shipping.py` |
+| 允许修改 | `shipping.py` |
 | 评分时限 | `120` 秒 |
 | 容器内工作区 / 工作树 | `/workspace` / `/workspace/repo` |
 
@@ -48,7 +47,7 @@
 | [`patches/regression-candidate.patch`](patches/regression-candidate.patch) | 把边界写死为 `>= 4999` 的错误修复 | `goal-5000` 与 `regression-5001` 通过，`regression-4999` 失败，`outcome: failed`，退出 `1` |
 | [`fixtures/applicable.patch`](fixtures/applicable.patch) | 与参考补丁内容相同的成功路径夹具 | 三项 `pass`，`outcome: passed`，退出 `0` |
 
-参考补丁只修改运费实现；`test_shipping.py` 的旧断言是否同步修正不影响评分结果。其余失败夹具（空白、不可应用、越界补丁与任务阶段夹具）见 [fixtures/README.md](fixtures/README.md)。
+参考补丁只修改运费实现；`test_shipping.py` 属于基线，在基线上失败、应用参考补丁后通过。其余失败夹具（空白、不可应用、越界补丁与任务阶段夹具）见 [fixtures/README.md](fixtures/README.md)。
 
 ## 5. 目录内容
 

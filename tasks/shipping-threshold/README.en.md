@@ -8,23 +8,22 @@
 
 `shipping.py` computes the shipping fee of a cart in cents. The business rule is: a subtotal of `5000` cents or more ships free; anything below the threshold pays the standard `800` cent fee.
 
-The baseline implementation tests `subtotal_cents > FREE_SHIPPING_THRESHOLD_CENTS`, so a subtotal of exactly `5000` cents is still charged `800`. `repo-src/test_shipping.py` records that buggy result as a development-test assertion.
+The baseline implementation tests `subtotal_cents > FREE_SHIPPING_THRESHOLD_CENTS`, so a subtotal of exactly `5000` cents is still charged `800`. `repo-src/test_shipping.py` is part of the baseline and already asserts the business rule that a `5000` cent cart ships free, so that development test fails on the baseline.
 
 Goals:
 
 - Fix `shipping_fee_cents` so a subtotal equal to the threshold ships free.
-- Update the assertion in `test_shipping.py` that records the old behavior so the development tests match the business rule.
-- Only `shipping.py` and `test_shipping.py` may be modified.
+- Only `shipping.py` may be modified; the development test already states the business rule and needs no change.
 
 ## 2. Fixed inputs
 
 | Item | Value |
 | --- | --- |
 | `taskId` / `taskVersion` | `shipping-threshold` / `1.0.0` |
-| Baseline commit | `a5114df4c529e6504fe34147e5c93ec6400493b4` |
+| Baseline commit | `c1ee7f8237998c7008d629ca991e26b7b22b71b5` |
 | Grading image | `rust:1.91.1@sha256:867f1d1162913c401378a8504fb17fe2032c760dc316448766f150a130204aad` (`linux/amd64`) |
 | Grading materials | `grading/`; `testsDigest` is `sha256:71885da2f83c757cd71d3a4f41ad6989b679bfcee9188339bfa0923841db8ac8` |
-| Allowed paths | `shipping.py`, `test_shipping.py` |
+| Allowed paths | `shipping.py` |
 | Grading timeout | `120` seconds |
 | Container workspace / worktree | `/workspace` / `/workspace/repo` |
 
@@ -48,7 +47,7 @@ The baseline repository is rebuilt deterministically from `repo-src/` by [`scrip
 | [`patches/regression-candidate.patch`](patches/regression-candidate.patch) | A wrong fix that hard-codes `>= 4999` | `goal-5000` and `regression-5001` pass, `regression-4999` fails, `outcome: failed`, exit `1` |
 | [`fixtures/applicable.patch`](fixtures/applicable.patch) | Success-path fixture with the same content as the reference patch | All three checks `pass`, `outcome: passed`, exit `0` |
 
-The reference patch only changes the fee implementation; whether the old assertion in `test_shipping.py` is updated does not affect the grading verdict. The remaining failure fixtures (blank, non-applicable and out-of-scope patches plus task-stage fixtures) are described in [fixtures/README.md](fixtures/README.md).
+The reference patch only changes the fee implementation; `test_shipping.py` is part of the baseline, fails on the baseline and passes once the reference patch is applied. The remaining failure fixtures (blank, non-applicable and out-of-scope patches plus task-stage fixtures) are described in [fixtures/README.md](fixtures/README.md).
 
 ## 5. Directory contents
 
