@@ -359,8 +359,9 @@ impl ContainerRunner for RecordingRunner {
     fn materials_write_denied(
         &self,
         container: &ContainerId,
+        root: &str,
     ) -> std::result::Result<bool, CommandFailure> {
-        let result = self.inner.materials_write_denied(container);
+        let result = self.inner.materials_write_denied(container, root);
         self.observed.borrow_mut().materials.push(result.clone());
         result
     }
@@ -698,7 +699,7 @@ fn assert_container_run(label: &str, outcome: &GradeOutcome, observed: &Observat
         observed
             .copies
             .iter()
-            .any(|call| call.dest == "/grading/baseline.bundle"),
+            .any(|call| call.dest == "/inputs/baseline.bundle"),
         "{label}: the baseline bundle must be copied"
     );
     assert!(

@@ -28,6 +28,14 @@ pub const PLATFORM_LINUX_AMD64: &str = "linux/amd64";
 /// Container path holding the read-only grading materials.
 pub const GRADING_ROOT: &str = "/grading";
 
+/// Container path holding the transport inputs (baseline bundle and candidate
+/// patch).
+///
+/// Kept outside [`GRADING_ROOT`] so a materials entry cannot share a path with
+/// the bundle or the patch and overwrite bytes whose digest was already
+/// verified.
+pub const INPUTS_ROOT: &str = "/inputs";
+
 /// Materials probe status: the write succeeded, i.e. the materials are writable.
 pub const MATERIALS_PROBE_WRITABLE: i32 = 0;
 /// Materials probe status: every write was rejected.
@@ -240,14 +248,17 @@ pub fn permission_error(failure: CommandFailure) -> StageError {
 /// The script exits with [`MATERIALS_PROBE_WRITABLE`] on a successful write,
 /// [`MATERIALS_PROBE_WRITE_DENIED`] when every path rejects writes,
 /// [`MATERIALS_PROBE_ROOT_MISSING`] when the root is absent and
-/// [`MATERIALS_PROBE_TOOL_ERROR`] when `find` reports its own failure, so an
-/// incomplete probe is never mistaken for a rejected write.
+/// [`MATERIALS_PROBE_TOOL_ERROR`] when a probe tool is missing or fails, so an
+/// incomplete probe is never mistaken for a rejected write. A missing `touch`
+/// or `find` is detected up front instead of being read as a denial.
 pub fn materials_probe_script(grading_root: &str) -> String {
     let root = grading_root.trim_end_matches('/');
     let probe = format!("{root}/.write-probe");
     format!(
         "if [ ! -d {root} ]; then exit {MATERIALS_PROBE_ROOT_MISSING}; fi; \
+         command -v touch >/dev/null 2>&1 || exit {MATERIALS_PROBE_TOOL_ERROR}; \
          if touch {probe} 2>/dev/null; then exit {MATERIALS_PROBE_WRITABLE}; fi; \
+         command -v find >/dev/null 2>&1 || exit {MATERIALS_PROBE_TOOL_ERROR}; \
          found=$(find {root} -writable -print -quit 2>/dev/null) || exit {MATERIALS_PROBE_TOOL_ERROR}; \
          [ -n \"$found\" ] && exit {MATERIALS_PROBE_WRITABLE}; \
          exit {MATERIALS_PROBE_WRITE_DENIED}"
@@ -373,13 +384,14 @@ pub trait ContainerRunner {
         container: &ContainerId,
     ) -> std::result::Result<ProbeReport, CommandFailure>;
 
-    /// Attempts a write inside [`GRADING_ROOT`] as [`RUNTIME_USER`].
+    /// Attempts a write inside `root` as [`RUNTIME_USER`].
     ///
-    /// `Ok(true)` means the write was rejected (materials are read-only). A
+    /// `Ok(true)` means the write was rejected (the tree is read-only). A
     /// probe that could not complete is an error, never `Ok`.
     fn materials_write_denied(
         &self,
         container: &ContainerId,
+        root: &str,
     ) -> std::result::Result<bool, CommandFailure>;
 
     fn copy_in(
@@ -446,7 +458,8 @@ pub fn wait_ready(
     }
 }
 
-/// Makes every copied [`GRADING_ROOT`] entry read-only for the grading user.
+/// Makes every copied entry in [`GRADING_ROOT`] and [`INPUTS_ROOT`] read-only
+/// for the grading user.
 ///
 /// `docker cp` copies host ownership and modes, so the copied bundle, patch
 /// and materials may still be writable by their owner. The recursive `a-w`
@@ -458,19 +471,24 @@ pub fn seal_materials(runner: &dyn ContainerRunner, container: &ContainerId) -> 
         "-R".to_string(),
         "a-w".to_string(),
         GRADING_ROOT.to_string(),
+        INPUTS_ROOT.to_string(),
     ];
     match runner.exec_as_root(container, &command, timeout_for(TimeoutPhase::Copy)) {
         Ok(output) if output.status == 0 => Ok(()),
         Ok(output) => Err(StageError::new(
             Stage::Environment,
             ErrorCode::MaterialsNotReadonly,
-            format!("chmod -R a-w {GRADING_ROOT} exited {}", output.status),
+            format!(
+                "chmod -R a-w {GRADING_ROOT} {INPUTS_ROOT} exited {}",
+                output.status
+            ),
         )),
         Err(failure) => Err(permission_error(failure)),
     }
 }
 
-/// Verifies [`GRADING_ROOT`] rejects writes from the grading user.
+/// Verifies [`GRADING_ROOT`] and [`INPUTS_ROOT`] reject writes from the
+/// grading user.
 ///
 /// A successful write → `environment` / `materials-not-readonly`;
 /// probe failure/timeout → `permission_error`.
@@ -478,15 +496,20 @@ pub fn verify_materials_readonly(
     runner: &dyn ContainerRunner,
     container: &ContainerId,
 ) -> Result<()> {
-    match runner.materials_write_denied(container) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(StageError::new(
-            Stage::Environment,
-            ErrorCode::MaterialsNotReadonly,
-            format!("{RUNTIME_USER} can write inside {GRADING_ROOT}"),
-        )),
-        Err(failure) => Err(permission_error(failure)),
+    for root in [GRADING_ROOT, INPUTS_ROOT] {
+        match runner.materials_write_denied(container, root) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(StageError::new(
+                    Stage::Environment,
+                    ErrorCode::MaterialsNotReadonly,
+                    format!("{RUNTIME_USER} can write inside {root}"),
+                ))
+            }
+            Err(failure) => return Err(permission_error(failure)),
+        }
     }
+    Ok(())
 }
 
 /// Builds the `docker run` argument vector.
@@ -743,6 +766,7 @@ impl ContainerRunner for FakeRunner {
     fn materials_write_denied(
         &self,
         _container: &ContainerId,
+        root: &str,
     ) -> std::result::Result<bool, CommandFailure> {
         match self.failure {
             Some(FakeFailure::Permission) => Err(CommandFailure::TimedOut),
@@ -752,7 +776,9 @@ impl ContainerRunner for FakeRunner {
                 map_materials_probe_status(self.materials_probe_status)
                     .map_err(|error| probe_failure(self.materials_probe_status, error))
             }
-            _ => Ok(!self.materials_writable),
+            // Only the materials root carries the scripted breach; the
+            // transport root is always sealed.
+            _ => Ok(!(self.materials_writable && root == GRADING_ROOT)),
         }
     }
 
@@ -867,6 +893,7 @@ pub struct DockerCli {
     pub binary: String,
     pub workspace: String,
     pub grading_root: String,
+    pub inputs_root: String,
 }
 
 impl DockerCli {
@@ -875,6 +902,7 @@ impl DockerCli {
             binary: "docker".to_string(),
             workspace: WORKSPACE_ROOT.to_string(),
             grading_root: GRADING_ROOT.to_string(),
+            inputs_root: INPUTS_ROOT.to_string(),
         }
     }
 
@@ -891,12 +919,14 @@ impl DockerCli {
     fn bootstrap_command(&self) -> Vec<String> {
         let workspace = self.workspace.trim_end_matches('/');
         let grading = self.grading_root.trim_end_matches('/');
+        let inputs = self.inputs_root.trim_end_matches('/');
         vec![
             "sh".to_string(),
             "-c".to_string(),
             format!(
-                "set -e; mkdir -p {workspace} {grading}; chmod 777 {workspace}; \
-                 touch {workspace}/{READY_FILE}; chmod -R a-w {grading}; exec sleep infinity"
+                "set -e; mkdir -p {workspace} {grading} {inputs}; chmod 777 {workspace}; \
+                 touch {workspace}/{READY_FILE}; chmod -R a-w {grading} {inputs}; \
+                 exec sleep infinity"
             ),
         ]
     }
@@ -1149,8 +1179,9 @@ impl ContainerRunner for DockerCli {
     fn materials_write_denied(
         &self,
         container: &ContainerId,
+        root: &str,
     ) -> std::result::Result<bool, CommandFailure> {
-        let script = materials_probe_script(&self.grading_root);
+        let script = materials_probe_script(root);
         let raw = self.run_raw(
             &self.exec_args(container, &["sh".to_string(), "-c".to_string(), script]),
             PERMISSION_TIMEOUT,

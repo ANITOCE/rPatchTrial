@@ -1142,8 +1142,9 @@ impl ContainerRunner for MutatingRunner {
     fn materials_write_denied(
         &self,
         container: &ContainerId,
+        root: &str,
     ) -> std::result::Result<bool, CommandFailure> {
-        self.inner.materials_write_denied(container)
+        self.inner.materials_write_denied(container, root)
     }
 
     fn copy_in(
@@ -1265,7 +1266,7 @@ fn staged_inputs_are_the_bytes_that_are_verified_and_copied() {
     let copies = runner.inner.copied_inputs();
     let patch_copy = copies
         .iter()
-        .find(|copy| copy.dest == "/grading/candidate.patch")
+        .find(|copy| copy.dest == "/inputs/candidate.patch")
         .expect("the candidate patch must be copied");
     assert_ne!(
         patch_copy.host, patch,
@@ -1312,6 +1313,58 @@ fn staged_inputs_are_the_bytes_that_are_verified_and_copied() {
             .filter(|copy| copy.dest.starts_with("/grading/"))
             .all(|copy| copy.host.starts_with(staging)),
         "every copied input must come from the same staging directory"
+    );
+}
+
+#[test]
+fn materials_cannot_overwrite_the_transported_artifacts() {
+    let fixture = TaskFixture::new();
+    // Materials that share a name with the transport inputs must land on a
+    // different container path, otherwise the later copy would silently
+    // replace bytes whose digest was already verified.
+    fs::write(fixture.materials.join("candidate.patch"), b"material copy")
+        .expect("material candidate.patch");
+    fs::write(
+        fixture.materials.join("baseline.bundle"),
+        b"material bundle",
+    )
+    .expect("material baseline.bundle");
+    fixture.write_task_json(&fixture.task_value());
+    let patch = fixture.write_patch("applicable.patch", APPLICABLE_PATCH);
+    let runner = fake_runner(&fixture.commit, &results_all_pass());
+
+    let outcome = grading::grade(&fixture.patch_request(&patch), &runner)
+        .expect("a grade with colliding materials names still writes a record");
+    assert_written(&outcome);
+    assert_eq!(outcome.record.outcome, Outcome::Passed);
+
+    let copies = runner.copied_inputs();
+    let transport: Vec<&str> = copies
+        .iter()
+        .filter(|copy| copy.dest.starts_with("/inputs/"))
+        .map(|copy| copy.dest.as_str())
+        .collect();
+    assert_eq!(
+        transport,
+        vec!["/inputs/baseline.bundle", "/inputs/candidate.patch"],
+        "transport inputs must live outside the materials root"
+    );
+    let material_patch = copies
+        .iter()
+        .find(|copy| copy.dest == "/grading/candidate.patch")
+        .expect("the material keeps its own /grading path");
+    assert_eq!(
+        material_patch.bytes.as_deref(),
+        Some(b"material copy".as_slice()),
+        "the material copy must keep the material bytes"
+    );
+    let transported_patch = copies
+        .iter()
+        .find(|copy| copy.dest == "/inputs/candidate.patch")
+        .expect("the candidate patch is transported separately");
+    assert_eq!(
+        transported_patch.bytes.as_deref(),
+        Some(APPLICABLE_PATCH.as_bytes())
     );
 }
 

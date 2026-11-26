@@ -468,3 +468,38 @@ fn timeouts_still_produce_writable_stage_records() {
         );
     }
 }
+
+#[test]
+fn materials_probe_distinguishes_missing_tools_from_a_denied_write() {
+    let script = docker::materials_probe_script("/grading");
+
+    assert!(
+        script.contains("command -v touch >/dev/null 2>&1 || exit 3"),
+        "a missing touch must not be read as a denied write: {script}"
+    );
+    assert!(
+        script.contains("command -v find >/dev/null 2>&1 || exit 3"),
+        "a missing find must not be read as a denied write: {script}"
+    );
+    assert!(
+        script.find("command -v touch").unwrap()
+            < script.find("touch /grading/.write-probe").unwrap(),
+        "touch must be probed before it is used: {script}"
+    );
+}
+
+#[test]
+fn materials_probe_tool_error_is_never_a_pass() {
+    let error = docker::map_materials_probe_status(Some(docker::MATERIALS_PROBE_TOOL_ERROR))
+        .expect_err("a probe that could not run is an error");
+    assert_eq!(error.stage, Stage::Environment);
+    assert_eq!(error.code, Some(ErrorCode::MaterialsNotReadonly));
+    assert_eq!(
+        docker::map_materials_probe_status(Some(docker::MATERIALS_PROBE_WRITE_DENIED)),
+        Ok(true)
+    );
+    assert_eq!(
+        docker::map_materials_probe_status(Some(docker::MATERIALS_PROBE_WRITABLE)),
+        Ok(false)
+    );
+}
