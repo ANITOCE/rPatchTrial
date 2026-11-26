@@ -74,11 +74,15 @@ pub struct RegradeRequest {
 /// Facts retained on a `regrade-input` record.
 ///
 /// The task snapshot is only carried once `task.json` parsed successfully:
-/// records with `task=null` must have empty `checks`.
+/// records with `task=null` must have empty `checks`. Every copied field is
+/// sanitized so a corrupt parent record cannot produce an invalid new record:
+/// the candidate must satisfy the approved Schema and the `taskSource` digest
+/// must be a `sha256:` digest.
 struct RegradeEvidence {
     parent_record_id: Option<String>,
     task_source: Option<record::TaskSource>,
     task: Option<TaskSnapshot>,
+    snapshot_bytes: Option<Vec<u8>>,
     candidate: Option<Candidate>,
     checks: Vec<CheckResult>,
     timeout_seconds: Option<u64>,
@@ -90,6 +94,7 @@ impl RegradeEvidence {
             parent_record_id: None,
             task_source: None,
             task: None,
+            snapshot_bytes: None,
             candidate: None,
             checks: Vec::new(),
             timeout_seconds: None,
@@ -99,23 +104,43 @@ impl RegradeEvidence {
     fn from_parent(parent: &GradeRecord) -> Self {
         Self {
             parent_record_id: Some(parent.record_id.clone()),
-            task_source: parent
-                .task_source
-                .clone()
-                .filter(record::TaskSource::is_absolute),
+            task_source: parent.task_source.clone().and_then(sanitize_task_source),
             task: None,
-            candidate: parent.candidate.clone(),
+            snapshot_bytes: None,
+            candidate: parent
+                .candidate
+                .clone()
+                .filter(record::Candidate::is_schema_valid),
             checks: Vec::new(),
             timeout_seconds: None,
         }
     }
 
-    fn with_snapshot(mut self, task: &TaskRecord, timeout_seconds: u64) -> Self {
+    fn with_snapshot(
+        mut self,
+        task: &TaskRecord,
+        snapshot_bytes: Vec<u8>,
+        timeout_seconds: u64,
+    ) -> Self {
         self.task = Some(TaskSnapshot::from_task(task));
+        self.snapshot_bytes = Some(snapshot_bytes);
         self.checks = unexecuted_checks(&task.expected_checks);
         self.timeout_seconds = Some(timeout_seconds);
         self
     }
+}
+
+/// Drops a recorded `taskSource` the Schema cannot carry.
+fn sanitize_task_source(source: record::TaskSource) -> Option<record::TaskSource> {
+    if !source.is_absolute() {
+        return None;
+    }
+    Some(record::TaskSource {
+        digest: source
+            .digest
+            .filter(|digest| crate::digest::is_digest(digest)),
+        ..source
+    })
 }
 
 fn regrade_error(code: ErrorCode, message: impl Into<String>) -> StageError {
@@ -133,7 +158,7 @@ fn record_id_component(task: Option<&TaskSnapshot>) -> &str {
 /// Writes the `regrade-input`/`environment` record for a rejected regrade.
 #[allow(clippy::too_many_arguments)]
 fn fail_regrade(
-    evidence: RegradeEvidence,
+    mut evidence: RegradeEvidence,
     error: StageError,
     records_dir: &Path,
     created_at: String,
@@ -145,22 +170,28 @@ fn fail_regrade(
     let dir = record::record_dir(records_dir, &record_id);
     let mut record = base_record(record_id, created_at);
     record.kind = RecordKind::Regrade;
-    record.parent_record_id = evidence.parent_record_id;
-    record.task_source = evidence.task_source;
-    record.task = evidence.task;
-    record.candidate = evidence.candidate;
-    record.checks = evidence.checks;
+    record.parent_record_id = evidence.parent_record_id.take();
+    record.task_source = evidence.task_source.take();
+    record.task = evidence.task.take();
+    record.candidate = evidence.candidate.take();
+    record.checks = std::mem::take(&mut evidence.checks);
     record.config = match evidence.timeout_seconds {
         Some(seconds) => Config::seconds(seconds),
         None => Config::unresolved(),
     };
     apply_failure(&mut record, &error);
-    complete(record, &dir, Vec::new(), started_at, started)
+    let files = match evidence.snapshot_bytes.take() {
+        Some(bytes) => vec![PendingArtifact::evidence(TASK_SNAPSHOT_ARTIFACT, bytes)],
+        None => Vec::new(),
+    };
+    complete(record, &dir, files, started_at, started)
 }
 
 /// Verifies the fixed inputs in contract order before a container exists.
 fn map_regrade_preflight(error: StageError) -> StageError {
-    if error.stage == Stage::TaskInput {
+    // `anchor-invalid` is only defined for `task-input`; a regrade reports an
+    // unusable baseline repository as an unresolved path.
+    if error.stage == Stage::TaskInput && error.code != Some(ErrorCode::AnchorInvalid) {
         StageError {
             stage: Stage::RegradeInput,
             code: error.code,
@@ -459,7 +490,7 @@ pub fn regrade(request: &RegradeRequest, runner: &dyn ContainerRunner) -> Result
     let effective_timeout = request
         .timeout_seconds
         .unwrap_or(parsed.timeouts.grading_seconds);
-    let evidence = evidence.with_snapshot(&parsed, effective_timeout);
+    let evidence = evidence.with_snapshot(&parsed, snapshot_bytes.clone(), effective_timeout);
 
     let candidate = match parent.candidate.clone() {
         Some(candidate) => candidate,
@@ -479,6 +510,19 @@ pub fn regrade(request: &RegradeRequest, runner: &dyn ContainerRunner) -> Result
     };
     let candidate_state = match candidate.kind {
         CandidateKind::Patch => {
+            if !candidate.is_schema_valid() {
+                return fail_regrade(
+                    evidence,
+                    regrade_error(
+                        ErrorCode::CandidateMissing,
+                        "patch candidate metadata is incomplete",
+                    ),
+                    &request.records_dir,
+                    created_at,
+                    started_at,
+                    started,
+                );
+            }
             let artifact = parent
                 .artifacts
                 .patch
@@ -514,19 +558,6 @@ pub fn regrade(request: &RegradeRequest, runner: &dyn ContainerRunner) -> Result
                     );
                 }
             };
-            if candidate.sha256.is_none() || candidate.bytes.is_none() {
-                return fail_regrade(
-                    evidence,
-                    regrade_error(
-                        ErrorCode::CandidateMissing,
-                        "patch candidate has no recorded size or digest",
-                    ),
-                    &request.records_dir,
-                    created_at,
-                    started_at,
-                    started,
-                );
-            }
             if !candidate.matches_bytes(&bytes) {
                 return fail_regrade(
                     evidence,

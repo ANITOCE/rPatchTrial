@@ -300,6 +300,23 @@ impl Candidate {
             && self.sha256.is_none()
             && self.bytes.is_none()
     }
+
+    /// `true` when the candidate satisfies the Schema's per-kind field rules.
+    ///
+    /// `baseline` requires all patch fields to be null; `patch` requires a
+    /// non-empty `fileName`, a `sha256:` digest and a recorded size.
+    pub fn is_schema_valid(&self) -> bool {
+        match self.kind {
+            CandidateKind::Baseline => self.is_baseline_without_patch(),
+            CandidateKind::Patch => {
+                self.file_name
+                    .as_deref()
+                    .is_some_and(|file_name| !file_name.is_empty())
+                    && self.sha256.as_deref().is_some_and(digest::is_digest)
+                    && self.bytes.is_some()
+            }
+        }
+    }
 }
 
 impl CheckResult {
@@ -631,32 +648,18 @@ impl GradeRecord {
         }
 
         if let Some(candidate) = &self.candidate {
-            match candidate.kind {
-                CandidateKind::Baseline => {
-                    if candidate.file_name.is_some()
-                        || candidate.sha256.is_some()
-                        || candidate.bytes.is_some()
-                    {
-                        return Err(RecordViolation::new(
-                            rules::CANDIDATE_FIELDS,
-                            "baseline candidates must have null patch fields",
-                        ));
-                    }
-                }
-                CandidateKind::Patch => {
-                    let valid = candidate
-                        .file_name
-                        .as_deref()
-                        .is_some_and(|name| !name.is_empty())
-                        && candidate.sha256.as_deref().is_some_and(digest::is_digest)
-                        && candidate.bytes.is_some();
-                    if !valid {
-                        return Err(RecordViolation::new(
-                            rules::CANDIDATE_FIELDS,
-                            "patch candidates require fileName, sha256 and bytes",
-                        ));
-                    }
-                }
+            if !candidate.is_schema_valid() {
+                return Err(RecordViolation::new(
+                    rules::CANDIDATE_FIELDS,
+                    match candidate.kind {
+                        CandidateKind::Baseline => {
+                            "baseline candidates must have null patch fields"
+                        }
+                        CandidateKind::Patch => {
+                            "patch candidates require fileName, sha256 and bytes"
+                        }
+                    },
+                ));
             }
         }
 

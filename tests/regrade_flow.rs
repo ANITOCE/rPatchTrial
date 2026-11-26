@@ -19,6 +19,7 @@ use rpatchtrial::docker::{
 use rpatchtrial::error::{ErrorCode, Stage};
 use rpatchtrial::grading::{self, GradeOutcome, RegradeRequest};
 use rpatchtrial::record::{self, Cleanup, Outcome, RecordKind};
+use rpatchtrial::task;
 use serde_json::{json, Value};
 
 // ---------------------------------------------------------------------------
@@ -216,6 +217,21 @@ fn assert_environment(outcome: &GradeOutcome, parent: &GradeOutcome, code: Error
     );
     assert_eq!(outcome.record.environment.container_id, None);
     assert_eq!(outcome.record.cleanup, Cleanup::not_attempted());
+}
+
+/// The approved Schema rejects `candidate` objects that do not match their
+/// `kind`, so the stored JSON must carry an explicit `null` instead.
+fn assert_stored_json_has_null_candidate(outcome: &GradeOutcome) {
+    let bytes = fs::read(outcome.record_dir.join("record.json")).expect("record.json");
+    let stored: Value = serde_json::from_slice(&bytes).expect("record JSON");
+    assert_eq!(
+        stored["candidate"],
+        Value::Null,
+        "record.json must not carry candidate metadata the Schema rejects"
+    );
+    let record =
+        rpatchtrial::record::GradeRecord::from_json_bytes(&bytes).expect("parse record.json");
+    assert_eq!(record.validate(), Ok(()));
 }
 
 #[test]
@@ -565,6 +581,71 @@ fn missing_candidate_snapshots_are_regrade_input() {
         &regrade(&fixture, &no_artifact),
         &graded,
         ErrorCode::CandidateMissing,
+    );
+}
+
+#[test]
+fn corrupt_parent_metadata_is_not_copied_into_regrade_input_records() {
+    let fixture = TaskFixture::new();
+    let graded = grade_patch(&fixture);
+    let loaded = task::load_task(&fixture.task_file).expect("valid task");
+
+    let null_candidate = tampered(&fixture, &graded.record_dir, "null-candidate", |value| {
+        value["candidate"]["fileName"] = Value::Null;
+        value["candidate"]["sha256"] = Value::Null;
+        value["candidate"]["bytes"] = Value::Null;
+    });
+    let outcome = regrade(&fixture, &null_candidate);
+    assert_regrade_input(&outcome, &graded, ErrorCode::CandidateMissing);
+    assert!(
+        outcome.record.candidate.is_none(),
+        "a candidate the schema rejects must not be copied into the new record"
+    );
+    assert_eq!(
+        outcome.record.validate_against_task(&loaded.task),
+        Ok(()),
+        "the rejected record still describes the task it was anchored to"
+    );
+    assert_stored_json_has_null_candidate(&outcome);
+
+    let empty_file_name = tampered(&fixture, &graded.record_dir, "empty-file-name", |value| {
+        value["candidate"]["fileName"] = json!("");
+    });
+    let outcome = regrade(&fixture, &empty_file_name);
+    assert_regrade_input(&outcome, &graded, ErrorCode::CandidateMissing);
+    assert_stored_json_has_null_candidate(&outcome);
+
+    let baseline = grade_baseline(&fixture);
+    let dirty_baseline = tampered(&fixture, &baseline.record_dir, "dirty-baseline", |value| {
+        value["candidate"]["bytes"] = json!(12);
+    });
+    let outcome = regrade(&fixture, &dirty_baseline);
+    assert_regrade_input(&outcome, &baseline, ErrorCode::CandidateMismatch);
+    assert_stored_json_has_null_candidate(&outcome);
+
+    let bad_source_digest = tampered(&fixture, &graded.record_dir, "bad-source", |value| {
+        value["taskSource"]["digest"] = json!("sha256:not-a-digest");
+    });
+    let outcome = regrade(&fixture, &bad_source_digest);
+    assert_regrade_input(&outcome, &graded, ErrorCode::SnapshotDigestMismatch);
+    assert_eq!(
+        outcome
+            .record
+            .task_source
+            .as_ref()
+            .and_then(|source| source.digest.as_deref()),
+        None,
+        "an unusable taskSource digest must not be copied verbatim"
+    );
+
+    let mismatched_snapshot = tampered(&fixture, &graded.record_dir, "bad-task", |value| {
+        value["task"]["taskId"] = json!("other-task");
+    });
+    let outcome = regrade(&fixture, &mismatched_snapshot);
+    assert_regrade_input(&outcome, &graded, ErrorCode::SnapshotMismatch);
+    assert!(
+        outcome.record.task.is_none(),
+        "an unverified task block must not be copied"
     );
 }
 
