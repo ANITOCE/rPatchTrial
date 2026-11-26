@@ -5,7 +5,7 @@
   "problemStatement": "../problem.md",
   "baseline": {
     "repository": "../../../target/sample-repos/shipping-threshold",
-    "commit": "a5114df4c529e6504fe34147e5c93ec6400493b4"
+    "commit": "c1ee7f8237998c7008d629ca991e26b7b22b71b5"
   },
   "image": {
     "reference": "rust:1.91.1",
@@ -44,8 +44,7 @@
     }
   ],
   "allowedPaths": [
-    "shipping.py",
-    "test_shipping.py"
+    "shipping.py"
   ],
   "timeouts": {
     "gradingSeconds": 120

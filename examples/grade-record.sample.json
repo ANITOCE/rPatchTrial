@@ -6,12 +6,12 @@
   "taskSource": {
     "file": "C:\\workspace\\rPatchTrial\\tasks\\shipping-threshold\\task.json",
     "baseDir": "C:\\workspace\\rPatchTrial\\tasks\\shipping-threshold",
-    "digest": "sha256:8a1ef189a88f5840b03e0d782dab9c5f3323afa727c93f2a583e3375680e0945"
+    "digest": "sha256:d889dc4f3db6b2cb7579d5eefc191e92a34eedcc9edddfe80ea05d66e5fa7f9b"
   },
   "task": {
     "taskId": "shipping-threshold",
     "taskVersion": "1.0.0",
-    "baselineCommit": "a5114df4c529e6504fe34147e5c93ec6400493b4",
+    "baselineCommit": "c1ee7f8237998c7008d629ca991e26b7b22b71b5",
     "imageReference": "rust:1.91.1",
     "imageDigest": "sha256:867f1d1162913c401378a8504fb17fe2032c760dc316448766f150a130204aad",
     "imagePlatform": "linux/amd64",
@@ -60,7 +60,7 @@
     "dockerServerVersion": "29.1.2",
     "imageId": "sha256:867f1d1162913c401378a8504fb17fe2032c760dc316448766f150a130204aad",
     "imagePlatform": "linux/amd64",
-    "baselineSha": "a5114df4c529e6504fe34147e5c93ec6400493b4",
+    "baselineSha": "c1ee7f8237998c7008d629ca991e26b7b22b71b5",
     "containerId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
   },
   "config": {

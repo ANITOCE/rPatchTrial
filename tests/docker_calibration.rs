@@ -32,7 +32,7 @@ use rpatchtrial::task::CheckKind;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-const BASELINE_COMMIT: &str = "a5114df4c529e6504fe34147e5c93ec6400493b4";
+const BASELINE_COMMIT: &str = "c1ee7f8237998c7008d629ca991e26b7b22b71b5";
 const IMAGE_REFERENCE: &str = "rust:1.91.1";
 const IMAGE_DIGEST: &str =
     "sha256:867f1d1162913c401378a8504fb17fe2032c760dc316448766f150a130204aad";
