@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::digest;
 use crate::error::{ErrorCode, Result, Stage, StageError};
+use crate::gitrepo;
 use crate::record::TaskSource;
 
 /// Supported `schemaVersion`.
@@ -349,6 +350,24 @@ impl TaskRecord {
         })
     }
 
+    /// Filesystem anchors: `problemStatement` is an existing regular file and
+    /// `baseline.repository` is the root of an existing Git work tree.
+    ///
+    /// Both violations are `task-input` / `anchor-invalid`; commit resolution
+    /// and reachability stay with [`crate::gitrepo::verify_baseline`] and keep
+    /// `baseline-missing` / `baseline-unreachable`.
+    pub fn verify_anchors(&self, task_file: &Path) -> Result<ResolvedTaskPaths> {
+        let paths = self.resolve_paths(task_file)?;
+        if !paths.problem_statement.is_file() {
+            return Err(anchor_error(format!(
+                "problem statement {} is not an existing file",
+                paths.problem_statement.display()
+            )));
+        }
+        gitrepo::verify_work_tree(&paths.repository)?;
+        Ok(paths)
+    }
+
     /// Filesystem checks: the materials directory exists and
     /// `grading.testsDigest` matches [`crate::digest::materials_digest`].
     ///
@@ -383,6 +402,10 @@ impl TaskRecord {
 
 fn schema_error(message: impl Into<String>) -> StageError {
     StageError::new(Stage::TaskInput, ErrorCode::TaskSchema, message)
+}
+
+fn anchor_error(message: impl Into<String>) -> StageError {
+    StageError::new(Stage::TaskInput, ErrorCode::AnchorInvalid, message)
 }
 
 fn is_lower_hex(value: &str, length: usize) -> bool {

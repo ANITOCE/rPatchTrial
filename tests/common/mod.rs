@@ -108,6 +108,11 @@ impl TaskFixture {
             commit,
             image_digest,
         };
+        fs::write(
+            fixture.root.join("problem.md"),
+            "# Problem\n\nFix the fee.\n",
+        )
+        .expect("problem statement");
         fixture.write_task_json(&fixture.task_value());
         fixture
     }

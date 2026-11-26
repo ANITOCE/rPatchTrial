@@ -15,7 +15,7 @@ use common::{
 use rpatchtrial::cli::{self, CommandOutput, EXIT_FATAL, EXIT_USAGE};
 use rpatchtrial::docker::FakeRunner;
 use rpatchtrial::error::{ErrorCode, Stage};
-use rpatchtrial::record::{GradeRecord, Outcome};
+use rpatchtrial::record::{Cleanup, GradeRecord, Outcome};
 use serde_json::{json, Value};
 
 fn path(path: &Path) -> String {
@@ -42,6 +42,77 @@ fn parse_json(output: &CommandOutput) -> Value {
             output.stdout
         )
     })
+}
+
+/// Both commands must report broken task anchors as `task-input`/`anchor-invalid`
+/// without creating a container or attempting cleanup.
+fn assert_anchor_invalid(fixture: &TaskFixture, runner: &FakeRunner) {
+    let task = path(&fixture.task_file);
+
+    let json = run(
+        &["rpatchtrial", "task", "validate", "--task", &task, "--json"],
+        runner,
+    );
+    assert_eq!(json.exit_code, 2, "stderr: {}", json.stderr);
+    let value = parse_json(&json);
+    assert_eq!(value["valid"], json!(false));
+    assert_eq!(value["stage"], json!("task-input"));
+    assert_eq!(value["code"], json!("anchor-invalid"));
+
+    let human = run(
+        &["rpatchtrial", "task", "validate", "--task", &task],
+        runner,
+    );
+    assert_eq!(human.exit_code, 2);
+    for expected in ["stage: task-input", "code: anchor-invalid", "error: "] {
+        assert!(
+            human.stdout.contains(expected),
+            "missing {expected:?} in:\n{}",
+            human.stdout
+        );
+    }
+
+    let graded = run(
+        &[
+            "rpatchtrial",
+            "grade",
+            "--task",
+            &task,
+            "--baseline",
+            "--records-dir",
+            &path(&fixture.records_dir()),
+            "--json",
+        ],
+        runner,
+    );
+    assert_eq!(graded.exit_code, 2, "stderr: {}", graded.stderr);
+    let record = parse_record(&graded);
+    assert_eq!(record.validate(), Ok(()));
+    assert_eq!(record.outcome, Outcome::Error);
+    assert_eq!(record.stage, Some(Stage::TaskInput));
+    assert_eq!(
+        record.error.as_ref().and_then(|error| error.code),
+        Some(ErrorCode::AnchorInvalid)
+    );
+    assert!(
+        record.task.is_some(),
+        "the task file parsed; only an anchor is broken"
+    );
+    assert!(
+        record.checks.iter().all(|check| !check.executed),
+        "no check may run without a container"
+    );
+    for fact in [
+        record.environment.docker_context.as_deref(),
+        record.environment.docker_server_version.as_deref(),
+        record.environment.image_id.as_deref(),
+        record.environment.image_platform.as_deref(),
+        record.environment.baseline_sha.as_deref(),
+        record.environment.container_id.as_deref(),
+    ] {
+        assert_eq!(fact, None, "anchor failures have no container facts");
+    }
+    assert_eq!(record.cleanup, Cleanup::not_attempted());
 }
 
 #[test]
@@ -496,6 +567,44 @@ fn task_validate_json_failure_matches_contract() {
     let value = parse_json(&output);
     assert_eq!(value["stage"], json!("task-input"));
     assert_eq!(value["code"], json!("image-platform-mismatch"));
+}
+
+#[test]
+fn broken_task_anchors_are_anchor_invalid_for_validate_and_grade() {
+    let fixture = TaskFixture::new();
+    let runner = fake_runner(&fixture.commit, &results_all_pass());
+    let problem = fixture.root.join("problem.md");
+    assert!(
+        problem.is_file(),
+        "the fixture ships the problem statement the task points at"
+    );
+
+    fs::remove_file(&problem).expect("remove problem statement");
+    assert_anchor_invalid(&fixture, &runner);
+    fs::write(&problem, "# Problem\n").expect("restore problem statement");
+
+    let repo = fixture.root.join("repo-src");
+    let moved = fixture.root.join("repo-src-moved");
+    fs::rename(&repo, &moved).expect("move the baseline repository");
+    assert_anchor_invalid(&fixture, &runner);
+    fs::rename(&moved, &repo).expect("restore the baseline repository");
+
+    let validate = run(
+        &[
+            "rpatchtrial",
+            "task",
+            "validate",
+            "--task",
+            &path(&fixture.task_file),
+            "--json",
+        ],
+        &runner,
+    );
+    assert_eq!(
+        validate.exit_code, 0,
+        "restored anchors validate again: {}",
+        validate.stdout
+    );
 }
 
 #[test]

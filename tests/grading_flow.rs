@@ -144,7 +144,7 @@ fn parsed_task_input_failures_keep_unexecuted_checks() {
 }
 
 #[test]
-fn internal_baseline_probe_failures_still_write_a_record() {
+fn non_repository_baseline_is_an_anchor_error() {
     let fixture = TaskFixture::new();
     fs::create_dir_all(fixture.root.join("not-a-repo")).expect("directory");
     let mut value = fixture.task_value();
@@ -152,15 +152,17 @@ fn internal_baseline_probe_failures_still_write_a_record() {
     fixture.write_task_json(&value);
 
     let outcome = grading::grade(&fixture.baseline_request(), &FakeRunner::ready())
-        .expect("internal failures write a record");
+        .expect("anchor failures write a record");
     assert_written(&outcome);
     assert_eq!(
         stage_of(&outcome),
-        (Some(Stage::Internal), Some(ErrorCode::Internal), 2)
+        (Some(Stage::TaskInput), Some(ErrorCode::AnchorInvalid), 2),
+        "a baseline path that is not a Git work tree is an input-anchor failure"
     );
     assert!(outcome.record.task.is_some());
     assert!(unexecuted(&outcome.record));
     assert_eq!(outcome.record.cleanup, Cleanup::not_attempted());
+    assert_eq!(outcome.record.environment.container_id, None);
 }
 
 #[test]

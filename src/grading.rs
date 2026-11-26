@@ -862,6 +862,11 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
         files.push(PendingArtifact::evidence(TASK_SNAPSHOT_ARTIFACT, bytes));
     }
 
+    if let Err(error) = task.verify_anchors(&request.task_file) {
+        apply_failure(&mut record, &error);
+        return complete(record, &record_dir, files, started_at, started);
+    }
+
     let candidate_state = match read_candidate(request) {
         Ok(state) => state,
         Err(error) => {

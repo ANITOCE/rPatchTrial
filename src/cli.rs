@@ -374,6 +374,7 @@ fn validate_task(
     runner: &dyn ContainerRunner,
 ) -> Result<(TaskRecord, ImageInspect)> {
     let loaded = task::load_task(task_file)?;
+    loaded.task.verify_anchors(task_file)?;
     let paths = loaded.task.verify_files(task_file)?;
     gitrepo::verify_baseline(&paths.repository, &loaded.task.baseline.commit)?;
     let image = runner

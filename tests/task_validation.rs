@@ -546,3 +546,68 @@ fn verify_files_rejects_missing_materials() {
         Some((Stage::TaskInput, Some(ErrorCode::MaterialsMissing)))
     );
 }
+
+fn init_repo(dir: &Path) {
+    fs::create_dir_all(dir).expect("repository directory");
+    let output = std::process::Command::new("git")
+        .current_dir(dir)
+        .args(["init", "-q"])
+        .output()
+        .expect("spawn git init");
+    assert!(
+        output.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn anchor_error(
+    value: &Result<ResolvedTaskPaths, StageError>,
+) -> Option<(Stage, Option<ErrorCode>)> {
+    value.as_ref().err().map(|error| (error.stage, error.code))
+}
+
+#[test]
+fn verify_anchors_require_a_problem_statement_and_a_git_work_tree() {
+    let temp = TempDir::new().expect("tempdir");
+    let base = temp.path();
+    let value = valid_json(&digest_pattern('b'));
+    let task_file = write_task(base, &value);
+    let record = parse_value(&value).expect("valid task shape");
+    let anchor_invalid = Some((Stage::TaskInput, Some(ErrorCode::AnchorInvalid)));
+
+    assert_eq!(
+        anchor_error(&record.verify_anchors(&task_file)),
+        anchor_invalid,
+        "a missing problem statement is an invalid anchor"
+    );
+    fs::create_dir(base.join("problem.md")).expect("blocking directory");
+    assert_eq!(
+        anchor_error(&record.verify_anchors(&task_file)),
+        anchor_invalid,
+        "a problem statement that is not a regular file is an invalid anchor"
+    );
+    fs::remove_dir(base.join("problem.md")).expect("remove blocking directory");
+    fs::write(base.join("problem.md"), "# Problem\n").expect("problem statement");
+
+    assert_eq!(
+        anchor_error(&record.verify_anchors(&task_file)),
+        anchor_invalid,
+        "a missing baseline repository is an invalid anchor"
+    );
+    fs::create_dir(base.join("repo-src")).expect("plain directory");
+    assert_eq!(
+        anchor_error(&record.verify_anchors(&task_file)),
+        anchor_invalid,
+        "a directory that is not a Git work tree is an invalid anchor"
+    );
+
+    init_repo(&base.join("repo-src"));
+    assert_eq!(
+        record
+            .verify_anchors(&task_file)
+            .map(|paths| paths.repository),
+        Ok(base.join("repo-src")),
+        "a Git work tree root is a valid anchor"
+    );
+}

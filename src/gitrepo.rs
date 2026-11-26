@@ -35,9 +35,11 @@ pub fn commit_reachable(repo: &Path, commit: &str) -> Result<bool> {
 
 /// Pre-flight baseline check before any container work.
 ///
+/// - Repository missing or not a Git work tree root → `task-input` / `anchor-invalid`
 /// - Unknown object → `task-input` / `baseline-missing`
 /// - Object exists but no ref contains it → `task-input` / `baseline-unreachable`
 pub fn verify_baseline(repo: &Path, commit: &str) -> Result<()> {
+    verify_work_tree(repo)?;
     if !commit_exists(repo, commit)? {
         return Err(StageError::new(
             Stage::TaskInput,
@@ -59,6 +61,44 @@ pub fn verify_baseline(repo: &Path, commit: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Verifies `repo` is the root of an existing Git work tree.
+///
+/// A missing directory, a bare repository and a plain directory fail with
+/// `task-input` / `anchor-invalid`; the commit checks keep their own codes once
+/// the repository exists.
+pub fn verify_work_tree(repo: &Path) -> Result<()> {
+    if !repo.is_dir() {
+        return Err(anchor_invalid(format!(
+            "baseline repository {} is not an existing directory",
+            repo.display()
+        )));
+    }
+    let output = git(repo, &["rev-parse", "--show-toplevel"])?;
+    if !output.status.success() {
+        return Err(anchor_invalid(format!(
+            "baseline repository {} is not a Git work tree: {}",
+            repo.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let reported = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let same_root = match (fs::canonicalize(repo), fs::canonicalize(&reported)) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => false,
+    };
+    if !same_root {
+        return Err(anchor_invalid(format!(
+            "baseline repository {} is not the root of a Git work tree",
+            repo.display()
+        )));
+    }
+    Ok(())
+}
+
+fn anchor_invalid(message: impl Into<String>) -> StageError {
+    StageError::new(Stage::TaskInput, ErrorCode::AnchorInvalid, message)
 }
 
 /// Writes `git bundle create <dest> --all` for `repo`.
