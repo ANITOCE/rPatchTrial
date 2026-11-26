@@ -372,6 +372,36 @@ fn record_dir_leaf_must_match_record_id() {
 }
 
 #[test]
+fn empty_parent_record_id_is_never_copied_into_the_new_record() {
+    let fixture = TaskFixture::new();
+    let graded = grade_patch(&fixture);
+    let copy = copy_record(&fixture, &graded.record_dir, "empty-id");
+    let mut value = record_json(&copy);
+    value["recordId"] = json!("");
+    write_record_json(&copy, &value);
+
+    let outcome = regrade(&fixture, &copy);
+    assert_written(&outcome);
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(
+        stage_of(&outcome),
+        (Some(Stage::RegradeInput), Some(ErrorCode::RecordIdMismatch))
+    );
+    assert_eq!(
+        outcome.record.parent_record_id, None,
+        "an empty original recordId must not become an empty parentRecordId"
+    );
+    assert_eq!(outcome.record.validate(), Ok(()));
+    let stored = record_json(&outcome.record_dir);
+    assert_eq!(stored["parentRecordId"], Value::Null);
+    assert_eq!(
+        stored["kind"],
+        json!("regrade"),
+        "a regrade-input record may omit the parent"
+    );
+}
+
+#[test]
 fn unreadable_record_json_is_regrade_input_without_parent() {
     let fixture = TaskFixture::new();
     let graded = grade_patch(&fixture);
@@ -847,7 +877,7 @@ fn regrade_copies_the_verified_snapshot_candidate_and_materials() {
     let copies = runner.copied_inputs();
     let patch_copy = copies
         .iter()
-        .find(|copy| copy.dest == "/grading/candidate.patch")
+        .find(|copy| copy.dest == "/inputs/candidate.patch")
         .expect("the candidate patch must be copied");
     assert_ne!(
         patch_copy.host, parent_patch,
@@ -925,6 +955,7 @@ impl ContainerRunner for NoDocker {
     fn materials_write_denied(
         &self,
         _container: &ContainerId,
+        _root: &str,
     ) -> std::result::Result<bool, CommandFailure> {
         Err(docker_missing())
     }

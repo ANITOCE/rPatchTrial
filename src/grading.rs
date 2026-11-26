@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::digest;
 use crate::docker::{
     self, CleanupResult, CommandFailure, ContainerId, ContainerRunner, ContainerSpec, ExecOutput,
-    TimeoutPhase, GRADING_ROOT,
+    TimeoutPhase, GRADING_ROOT, INPUTS_ROOT,
 };
 use crate::error::{ErrorCode, Result, Stage, StageError};
 use crate::gitrepo;
@@ -103,7 +103,7 @@ impl RegradeEvidence {
 
     fn from_parent(parent: &GradeRecord) -> Self {
         Self {
-            parent_record_id: Some(parent.record_id.clone()),
+            parent_record_id: sanitize_parent_record_id(&parent.record_id),
             task_source: parent.task_source.clone().and_then(sanitize_task_source),
             task: None,
             snapshot_bytes: None,
@@ -145,6 +145,15 @@ fn sanitize_task_source(source: record::TaskSource) -> Option<record::TaskSource
 
 fn regrade_error(code: ErrorCode, message: impl Into<String>) -> StageError {
     StageError::new(Stage::RegradeInput, code, message)
+}
+
+/// Keeps a parent record id only when the record Schema accepts it.
+///
+/// `parentRecordId` must be a non-empty record id; a corrupt original record
+/// therefore yields `None` instead of writing `""`, and the regrade record is
+/// only allowed to omit it while it is a `regrade-input` record.
+fn sanitize_parent_record_id(record_id: &str) -> Option<String> {
+    ids::parse_record_id(record_id).map(|_| record_id.to_string())
 }
 
 fn record_id_component(task: Option<&TaskSnapshot>) -> &str {
@@ -735,7 +744,7 @@ pub fn regrade(request: &RegradeRequest, runner: &dyn ContainerRunner) -> Result
     let record_dir = record::record_dir(&request.records_dir, &record_id);
     let mut record = base_record(record_id, created_at);
     record.kind = RecordKind::Regrade;
-    record.parent_record_id = Some(parent.record_id.clone());
+    record.parent_record_id = sanitize_parent_record_id(&parent.record_id);
     record.task_source = Some(source);
     record.task = Some(snapshot);
     record.candidate = Some(candidate);
@@ -1497,15 +1506,11 @@ fn copy_inputs(
     candidate_patch: Option<&Path>,
 ) -> Result<()> {
     runner
-        .copy_in(
-            container,
-            bundle,
-            &format!("{GRADING_ROOT}/baseline.bundle"),
-        )
+        .copy_in(container, bundle, &format!("{INPUTS_ROOT}/baseline.bundle"))
         .map_err(docker::copy_error)?;
     if let Some(patch) = candidate_patch {
         runner
-            .copy_in(container, patch, &format!("{GRADING_ROOT}/candidate.patch"))
+            .copy_in(container, patch, &format!("{INPUTS_ROOT}/candidate.patch"))
             .map_err(docker::copy_error)?;
     }
     let entries = fs::read_dir(materials_dir).map_err(|error| {
@@ -1550,7 +1555,7 @@ fn checkout_baseline(
             "git".to_string(),
             "clone".to_string(),
             "-q".to_string(),
-            format!("{GRADING_ROOT}/baseline.bundle"),
+            format!("{INPUTS_ROOT}/baseline.bundle"),
             worktree.to_string(),
         ],
         vec![
@@ -1633,7 +1638,7 @@ fn apply_patch(
         task.grading.worktree.clone(),
         "apply".to_string(),
         "--whitespace=nowarn".to_string(),
-        format!("{GRADING_ROOT}/candidate.patch"),
+        format!("{INPUTS_ROOT}/candidate.patch"),
     ];
     let result = runner.exec(container, &command, docker::timeout_for(TimeoutPhase::Copy));
     match result {
