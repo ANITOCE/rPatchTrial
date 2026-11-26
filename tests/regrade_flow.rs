@@ -1148,7 +1148,11 @@ fn imported_parent_ids_are_carried_into_a_successful_regrade() {
     let fixture = TaskFixture::new();
     let graded = grade_patch(&fixture);
     let source = copy_record(&fixture, &graded.record_dir, "imported-source");
-    let copy = fixture.root.join("copies").join("imported").join("imported-grade");
+    let copy = fixture
+        .root
+        .join("copies")
+        .join("imported")
+        .join("imported-grade");
     copy_tree(&source, &copy);
     let mut value = record_json(&copy);
     value["recordId"] = json!("imported-grade");
