@@ -1,0 +1,73 @@
+# rPatchTrial
+
+[中文](README.md)
+
+rPatchTrial measures how well code agents fix bugs by using fixed defect tasks and an independent acceptance environment. Developers can review the changes, tool feedback and grading, see exactly which step failed, and compare agent strategies on identical task inputs. Phase 01 ships a native Windows Rust CLI: candidates enter only as Git patches, grading restarts from the fixed commit in a clean Docker Linux container, and every run writes a reviewable per-check record.
+
+## Current scope
+
+- Delivered (Phase 01): the fixed `shipping-threshold` task, the `grade`/`regrade`/`task validate` CLI entries, reference and wrong-candidate calibration, failure fixtures, grade records and regrade.
+- Next (Phase 02): a real model agent loop, execution containers, full run records and SWE-bench integration.
+
+## Prerequisites
+
+- Windows 10/11, Rust `1.96.0` (see `rust-toolchain.toml`), Git `2.42` or newer.
+- Docker Desktop is running, `docker context show` returns `desktop-linux`, and the grading image `rust:1.91.1@sha256:867f1d1162913c401378a8504fb17fe2032c760dc316448766f150a130204aad` exists locally. Grading uses `--pull=never` and never pulls silently.
+
+## Quick start
+
+```powershell
+cargo build
+pwsh -File scripts/build-sample-repo.ps1
+$task = "tasks/shipping-threshold/task.json"
+cargo run -- task validate --task $task
+cargo run -- grade --task $task --baseline
+cargo run -- grade --task $task --candidate tasks/shipping-threshold/patches/reference.patch
+```
+
+The unmodified baseline exits `1`; the reference patch exits `0`. Each run writes a grade record under `runs/<recordId>`.
+
+## Documentation
+
+- [Usage](docs/usage.en.md): arguments, exit codes, error codes and record fields for `grade`, `regrade` and `task validate` ([中文](docs/usage.md)).
+- [Task description](tasks/shipping-threshold/README.en.md): problem, fixed inputs, the three checks, reference/wrong patches and reproduction commands ([中文](tasks/shipping-threshold/README.md)).
+- [Problem statement](tasks/shipping-threshold/problem.md).
+- [Failure fixtures](tasks/shipping-threshold/fixtures/README.en.md): target stages, error codes and valid preconditions.
+- [Desensitized grade-record sample](examples/grade-record.sample.json).
+
+## Repository layout
+
+| Path | Description |
+| --- | --- |
+| `Cargo.toml`, `rust-toolchain.toml` | Rust workspace and pinned toolchain. |
+| `src/` | CLI, task validation, grading orchestration, Docker and Git calls, record model. |
+| `tests/` | Unit, integration and `#[ignore]` real-container tests. |
+| `tasks/shipping-threshold/` | Fixed task, grading materials, patches and fixtures. |
+| `scripts/build-sample-repo.ps1` | Deterministically rebuilds the sample baseline repository. |
+| `docs/usage.md` | Usage guide. |
+| `examples/grade-record.sample.json` | Desensitized grade-record sample. |
+| `runs/` | Local grade records, not committed. |
+
+## Quality checks
+
+```powershell
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Real-container tests that need Docker and the fixed image:
+
+```powershell
+cargo test -- --ignored --nocapture
+```
+
+## Notes
+
+- `taskSource`, the task snapshot, per-check results and logs in a grade record make fixed inputs and failure stages reviewable.
+- Credentials and authorization headers are never written to stdout, stderr or records; Phase 01 reads no model-service credentials.
+- `runs/` is a local records directory and is listed in `.gitignore`.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
