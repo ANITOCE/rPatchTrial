@@ -27,7 +27,7 @@ Goals:
 | Grading timeout | `120` seconds |
 | Container workspace / worktree | `/workspace` / `/workspace/repo` |
 
-The baseline repository is rebuilt deterministically from `repo-src/` by [`scripts/build-sample-repo.ps1`](../../scripts/build-sample-repo.ps1): fixed author, timestamps and commit message produce the same commit SHA on every run. `testsDigest` is computed over `grading/` files sorted by relative path as `sha256("<relpath>\0<size>\0<fileSha256>\n")` per file.
+The baseline repository is rebuilt deterministically from `repo-src/` by [`scripts/build-sample-repo.ps1`](../../scripts/build-sample-repo.ps1): fixed author, timestamps and commit message produce the same commit SHA on every run. A rebuild replaces the whole history at that path, so when the target repository's HEAD differs from the recorded baseline the script requires an explicit `-Force`; records bound to a superseded baseline can no longer be regraded. `testsDigest` is computed over `grading/` files sorted by relative path as `sha256("<relpath>\0<size>\0<fileSha256>\n")` per file.
 
 ## 3. The three checks
 

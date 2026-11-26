@@ -27,7 +27,7 @@
 | 评分时限 | `120` 秒 |
 | 容器内工作区 / 工作树 | `/workspace` / `/workspace/repo` |
 
-基线仓库由 [`scripts/build-sample-repo.ps1`](../../scripts/build-sample-repo.ps1) 从 `repo-src/` 确定性重建：固定作者、时间与提交信息，因此每次得到同一提交 SHA。`testsDigest` 按相对路径排序，对 `grading/` 下每个文件以 `sha256("<relpath>\0<size>\0<fileSha256>\n")` 逐行计算。
+基线仓库由 [`scripts/build-sample-repo.ps1`](../../scripts/build-sample-repo.ps1) 从 `repo-src/` 确定性重建：固定作者、时间与提交信息，因此每次得到同一提交 SHA。重建替换该路径上的整段历史，若目标仓库 `HEAD` 与 `task.json` 记录的基线不同则需显式 `-Force`，否则绑定旧基线的历史记录将无法继续重判。`testsDigest` 按相对路径排序，对 `grading/` 下每个文件以 `sha256("<relpath>\0<size>\0<fileSha256>\n")` 逐行计算。
 
 ## 3. 三项检查
 
