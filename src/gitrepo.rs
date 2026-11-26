@@ -35,11 +35,11 @@ pub fn commit_reachable(repo: &Path, commit: &str) -> Result<bool> {
 
 /// Pre-flight baseline check before any container work.
 ///
-/// - Repository missing or not a Git work tree root → `task-input` / `anchor-invalid`
+/// - Repository missing or not a local Git repository root → `task-input` / `anchor-invalid`
 /// - Unknown object → `task-input` / `baseline-missing`
 /// - Object exists but no ref contains it → `task-input` / `baseline-unreachable`
 pub fn verify_baseline(repo: &Path, commit: &str) -> Result<()> {
-    verify_work_tree(repo)?;
+    verify_repository(repo)?;
     if !commit_exists(repo, commit)? {
         return Err(StageError::new(
             Stage::TaskInput,
@@ -63,22 +63,36 @@ pub fn verify_baseline(repo: &Path, commit: &str) -> Result<()> {
     Ok(())
 }
 
-/// Verifies `repo` is the root of an existing Git work tree.
+/// Verifies `repo` is an existing local Git repository.
 ///
-/// A missing directory, a bare repository and a plain directory fail with
-/// `task-input` / `anchor-invalid`; the commit checks keep their own codes once
-/// the repository exists.
-pub fn verify_work_tree(repo: &Path) -> Result<()> {
+/// A bare repository and the root of a work tree both qualify, matching the
+/// approved data model ("本地 Git 仓库路径"). A missing directory, a plain
+/// directory or a subdirectory of a repository fails with `task-input` /
+/// `anchor-invalid`; the commit checks keep their own codes once the
+/// repository exists.
+pub fn verify_repository(repo: &Path) -> Result<()> {
     if !repo.is_dir() {
         return Err(anchor_invalid(format!(
             "baseline repository {} is not an existing directory",
             repo.display()
         )));
     }
+    let git_dir = git(repo, &["rev-parse", "--git-dir"])?;
+    if !git_dir.status.success() {
+        return Err(anchor_invalid(format!(
+            "baseline repository {} is not a Git repository: {}",
+            repo.display(),
+            String::from_utf8_lossy(&git_dir.stderr).trim()
+        )));
+    }
+    let bare = git(repo, &["rev-parse", "--is-bare-repository"])?;
+    if bare.status.success() && String::from_utf8_lossy(&bare.stdout).trim() == "true" {
+        return Ok(());
+    }
     let output = git(repo, &["rev-parse", "--show-toplevel"])?;
     if !output.status.success() {
         return Err(anchor_invalid(format!(
-            "baseline repository {} is not a Git work tree: {}",
+            "baseline repository {} is not a Git work tree root or bare repository: {}",
             repo.display(),
             String::from_utf8_lossy(&output.stderr).trim()
         )));
@@ -90,7 +104,7 @@ pub fn verify_work_tree(repo: &Path) -> Result<()> {
     };
     if !same_root {
         return Err(anchor_invalid(format!(
-            "baseline repository {} is not the root of a Git work tree",
+            "baseline repository {} is not the root of a Git work tree or a bare repository",
             repo.display()
         )));
     }
@@ -262,6 +276,11 @@ fn run(dir: &Path, args: &[&str]) -> Result<Output> {
             "advice.detachedHead=false",
             "-c",
             "core.autocrlf=false",
+            // The baseline path is always an explicit repository chosen by the
+            // task, so a bare repository there is intentional. Git 2.42+
+            // otherwise refuses to open one (`safe.bareRepository=explicit`).
+            "-c",
+            "safe.bareRepository=all",
         ])
         .args(args)
         .output()

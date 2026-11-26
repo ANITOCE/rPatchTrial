@@ -205,3 +205,43 @@ fn unreachable_commit_is_not_carried_by_the_bundle() {
         "bundle --all must not carry unreachable objects"
     );
 }
+
+#[test]
+fn bare_repository_is_a_valid_baseline_anchor() {
+    let (temp, first, _) = repo_with_two_commits();
+    let bare = temp.path().join("bare.git");
+    let bare_text = bare.to_string_lossy().into_owned();
+    git(
+        temp.path(),
+        &["clone", "-q", "--bare", ".", bare_text.as_str()],
+    );
+
+    assert_eq!(
+        gitrepo::verify_repository(&bare),
+        Ok(()),
+        "the approved model accepts a local Git repository, including a bare one"
+    );
+    assert_eq!(gitrepo::verify_baseline(&bare, &first), Ok(()));
+
+    let bundle = temp.path().join("bare.bundle");
+    assert_eq!(gitrepo::create_bundle(&bare, &bundle), Ok(()));
+}
+
+#[test]
+fn repository_subdirectory_is_not_an_anchor() {
+    let (temp, _, _) = repo_with_two_commits();
+    let nested = temp.path().join("nested");
+    fs::create_dir_all(&nested).expect("nested dir");
+
+    assert_eq!(
+        gitrepo::verify_repository(&nested)
+            .err()
+            .map(|error| (error.stage, error.code)),
+        Some((Stage::TaskInput, Some(ErrorCode::AnchorInvalid)))
+    );
+    assert_eq!(
+        gitrepo::verify_repository(temp.path()),
+        Ok(()),
+        "the repository root stays valid"
+    );
+}

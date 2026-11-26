@@ -361,7 +361,7 @@ impl TaskRecord {
                 paths.problem_statement.display()
             )));
         }
-        gitrepo::verify_work_tree(&paths.repository)?;
+        gitrepo::verify_repository(&paths.repository)?;
         Ok(paths)
     }
 
