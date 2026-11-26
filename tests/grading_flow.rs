@@ -536,6 +536,40 @@ fn materials_failures_are_environment_and_clean_up() {
 }
 
 #[test]
+fn incomplete_materials_probe_is_environment_not_a_pass() {
+    let fixture = TaskFixture::new();
+
+    let probe_incomplete = FakeRunner {
+        materials_probe_status: Some(3),
+        ..fake_runner(&fixture.commit, &results_all_pass())
+    };
+    let outcome = grading::grade(&fixture.baseline_request(), &probe_incomplete)
+        .expect("an incomplete probe writes a record");
+    assert_written(&outcome);
+    assert_eq!(outcome.record.outcome, Outcome::Error);
+    assert_eq!(
+        stage_of(&outcome),
+        (
+            Some(Stage::Environment),
+            Some(ErrorCode::MaterialsNotReadonly),
+            2
+        ),
+        "a probe that could not complete must never read as a pass"
+    );
+    assert!(unexecuted(&outcome.record));
+    assert_eq!(
+        outcome
+            .record
+            .error
+            .as_ref()
+            .map(|error| error.message.contains("could not complete")),
+        Some(true),
+        "the record must name the incomplete probe"
+    );
+    assert_eq!(outcome.record.cleanup.container_removed, Some(true));
+}
+
+#[test]
 fn image_failures_are_environment_without_cleanup() {
     let fixture = TaskFixture::new();
 

@@ -245,6 +245,61 @@ fn fake_runner_verifies_materials_are_read_only() {
 }
 
 #[test]
+fn materials_probe_script_reports_tool_errors() {
+    let script = docker::materials_probe_script("/grading");
+
+    assert!(
+        script.contains("found=$(find /grading -writable -print -quit 2>/dev/null) || exit 3"),
+        "find must run unpiped so its own failure can be reported: {script}"
+    );
+    assert!(
+        !script.contains("| grep"),
+        "a grep pipeline hides a find failure behind grep's status: {script}"
+    );
+    assert!(
+        script.contains("[ -n \"$found\" ] && exit 0"),
+        "only a non-empty find result is a breach: {script}"
+    );
+    assert!(
+        script.contains("exit 2"),
+        "a missing materials root keeps its own status: {script}"
+    );
+    assert!(
+        script.trim_end().ends_with("exit 1"),
+        "a complete probe without a writable path denies writes: {script}"
+    );
+}
+
+#[test]
+fn materials_probe_status_mapping_fails_closed() {
+    assert_eq!(docker::map_materials_probe_status(Some(0)), Ok(false));
+    assert_eq!(docker::map_materials_probe_status(Some(1)), Ok(true));
+
+    for status in [Some(2), Some(3)] {
+        let error = docker::map_materials_probe_status(status).err();
+        assert_eq!(
+            error.as_ref().map(|error| (error.stage, error.code)),
+            Some((Stage::Environment, Some(ErrorCode::MaterialsNotReadonly))),
+            "{status:?} must fail closed"
+        );
+        assert_eq!(
+            error.map(|error| error.message.contains("could not complete")),
+            Some(true),
+            "{status:?} must name the incomplete probe"
+        );
+    }
+
+    for status in [None, Some(7), Some(125)] {
+        let error = docker::map_materials_probe_status(status).err();
+        assert_eq!(
+            error.as_ref().map(|error| (error.stage, error.code)),
+            Some((Stage::Environment, Some(ErrorCode::MaterialsNotReadonly))),
+            "{status:?} must keep the infrastructure failure path"
+        );
+    }
+}
+
+#[test]
 fn seal_materials_runs_chmod_recursively_and_maps_failures() {
     let container = ContainerId("fake".to_string());
 

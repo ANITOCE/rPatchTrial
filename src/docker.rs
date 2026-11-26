@@ -5,7 +5,8 @@
 //! - Readiness is probed as the grading user (`65534:65534`) with
 //!   `test -f <workspace>/.ready && test -w <workspace>`.
 //! - `/grading` is sealed read-only as root (`chmod -R a-w`) after the copy
-//!   and must then reject writes from the grading user for every entry.
+//!   and must then reject writes from the grading user for every entry. A
+//!   probe whose own tools fail reports that instead of a rejected write.
 //! - Start, readiness, materials copy, permission probe, result read and
 //!   cleanup have the deadlines returned by [`timeout_for`] (10/10/30/10/10/10
 //!   seconds); the grading command uses the task/CLI timeout.
@@ -26,6 +27,15 @@ pub const PLATFORM_LINUX_AMD64: &str = "linux/amd64";
 
 /// Container path holding the read-only grading materials.
 pub const GRADING_ROOT: &str = "/grading";
+
+/// Materials probe status: the write succeeded, i.e. the materials are writable.
+pub const MATERIALS_PROBE_WRITABLE: i32 = 0;
+/// Materials probe status: every write was rejected.
+pub const MATERIALS_PROBE_WRITE_DENIED: i32 = 1;
+/// Materials probe status: the materials root does not exist.
+pub const MATERIALS_PROBE_ROOT_MISSING: i32 = 2;
+/// Materials probe status: `find` or `touch` could not complete the probe.
+pub const MATERIALS_PROBE_TOOL_ERROR: i32 = 3;
 
 /// Default container workspace root.
 pub const WORKSPACE_ROOT: &str = "/workspace";
@@ -225,6 +235,53 @@ pub fn permission_error(failure: CommandFailure) -> StageError {
     )
 }
 
+/// Builds the `sh -c` script that verifies `grading_root` rejects writes.
+///
+/// The script exits with [`MATERIALS_PROBE_WRITABLE`] on a successful write,
+/// [`MATERIALS_PROBE_WRITE_DENIED`] when every path rejects writes,
+/// [`MATERIALS_PROBE_ROOT_MISSING`] when the root is absent and
+/// [`MATERIALS_PROBE_TOOL_ERROR`] when `find` reports its own failure, so an
+/// incomplete probe is never mistaken for a rejected write.
+pub fn materials_probe_script(grading_root: &str) -> String {
+    let root = grading_root.trim_end_matches('/');
+    let probe = format!("{root}/.write-probe");
+    format!(
+        "if [ ! -d {root} ]; then exit {MATERIALS_PROBE_ROOT_MISSING}; fi; \
+         if touch {probe} 2>/dev/null; then exit {MATERIALS_PROBE_WRITABLE}; fi; \
+         found=$(find {root} -writable -print -quit 2>/dev/null) || exit {MATERIALS_PROBE_TOOL_ERROR}; \
+         [ -n \"$found\" ] && exit {MATERIALS_PROBE_WRITABLE}; \
+         exit {MATERIALS_PROBE_WRITE_DENIED}"
+    )
+}
+
+/// Maps a materials probe status to "the write was denied".
+///
+/// [`MATERIALS_PROBE_WRITABLE`] is a breach (`Ok(false)`) and
+/// [`MATERIALS_PROBE_WRITE_DENIED`] is `Ok(true)`. A root that is missing or a
+/// probe tool that failed cannot decide the question, so both are an
+/// `environment` / `materials-not-readonly` error that names the incomplete
+/// probe; every other status keeps the infrastructure failure path.
+pub fn map_materials_probe_status(status: Option<i32>) -> Result<bool> {
+    match status {
+        Some(MATERIALS_PROBE_WRITABLE) => Ok(false),
+        Some(MATERIALS_PROBE_WRITE_DENIED) => Ok(true),
+        Some(code @ (MATERIALS_PROBE_ROOT_MISSING | MATERIALS_PROBE_TOOL_ERROR)) => {
+            Err(StageError::new(
+                Stage::Environment,
+                ErrorCode::MaterialsNotReadonly,
+                format!(
+                    "materials read-only probe could not complete (exit {code}): \
+                     {GRADING_ROOT} is missing or find/touch failed"
+                ),
+            ))
+        }
+        other => Err(permission_error(CommandFailure::Failed {
+            status: other,
+            stderr: "the probe returned no usable status".to_string(),
+        })),
+    }
+}
+
 /// Result file read failure or timeout → `grading-incomplete` / `result-read-timeout`.
 pub fn result_read_error(failure: CommandFailure) -> StageError {
     StageError::new(
@@ -318,7 +375,8 @@ pub trait ContainerRunner {
 
     /// Attempts a write inside [`GRADING_ROOT`] as [`RUNTIME_USER`].
     ///
-    /// `Ok(true)` means the write was rejected (materials are read-only).
+    /// `Ok(true)` means the write was rejected (materials are read-only). A
+    /// probe that could not complete is an error, never `Ok`.
     fn materials_write_denied(
         &self,
         container: &ContainerId,
@@ -480,6 +538,9 @@ pub struct FakeRunner {
     pub workspace_writable: bool,
     /// When `true`, writing into [`GRADING_ROOT`] succeeds (a contract breach).
     pub materials_writable: bool,
+    /// When set, the materials probe reports this scripted status instead of
+    /// `materials_writable`, through the same mapping as the Docker CLI.
+    pub materials_probe_status: Option<i32>,
     pub failure: Option<FakeFailure>,
     /// Container identifier handed out by [`ContainerRunner::start`].
     pub container_id: String,
@@ -560,6 +621,7 @@ impl FakeRunner {
             ready_file: true,
             workspace_writable: true,
             materials_writable: false,
+            materials_probe_status: None,
             failure: None,
             container_id: "fake-container".to_string(),
             result_bytes: Vec::new(),
@@ -684,6 +746,12 @@ impl ContainerRunner for FakeRunner {
     ) -> std::result::Result<bool, CommandFailure> {
         match self.failure {
             Some(FakeFailure::Permission) => Err(CommandFailure::TimedOut),
+            // A scripted status goes through the CLI's mapping, so a probe
+            // that could not complete surfaces as an error rather than a pass.
+            _ if self.materials_probe_status.is_some() => {
+                map_materials_probe_status(self.materials_probe_status)
+                    .map_err(|error| probe_failure(self.materials_probe_status, error))
+            }
             _ => Ok(!self.materials_writable),
         }
     }
@@ -987,6 +1055,14 @@ fn raw_into_failure(raw: RawOutput) -> CommandFailure {
     }
 }
 
+/// Carries a probe status error's message into the runner failure.
+fn probe_failure(status: Option<i32>, error: StageError) -> CommandFailure {
+    CommandFailure::Failed {
+        status,
+        stderr: error.message,
+    }
+}
+
 fn is_exec_infrastructure_status(status: Option<i32>) -> bool {
     matches!(status, Some(125..=127))
 }
@@ -1074,24 +1150,19 @@ impl ContainerRunner for DockerCli {
         &self,
         container: &ContainerId,
     ) -> std::result::Result<bool, CommandFailure> {
-        let probe = format!("{}/.write-probe", self.grading_root.trim_end_matches('/'));
-        // Rejecting one directory write is not enough: every copied entry must
-        // reject writes too, so any writable path inside the materials counts
-        // as a breach.
-        let root = self.grading_root.trim_end_matches('/');
-        let script = format!(
-            "if [ ! -d {root} ]; then exit 2; fi; \
-             if touch {probe} 2>/dev/null; then exit 0; fi; \
-             if find {root} -writable -print -quit 2>/dev/null | grep -q .; then exit 0; fi; \
-             exit 1"
-        );
+        let script = materials_probe_script(&self.grading_root);
         let raw = self.run_raw(
             &self.exec_args(container, &["sh".to_string(), "-c".to_string(), script]),
             PERMISSION_TIMEOUT,
         )?;
         match raw.status {
-            Some(0) => Ok(false),
-            Some(1) => Ok(true),
+            Some(
+                code @ (MATERIALS_PROBE_WRITABLE
+                | MATERIALS_PROBE_WRITE_DENIED
+                | MATERIALS_PROBE_ROOT_MISSING
+                | MATERIALS_PROBE_TOOL_ERROR),
+            ) => map_materials_probe_status(Some(code))
+                .map_err(|error| probe_failure(Some(code), error)),
             _ => Err(raw_into_failure(raw)),
         }
     }
