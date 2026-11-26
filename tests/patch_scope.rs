@@ -230,3 +230,32 @@ fn check_patch_scope_ignores_blank_patch() {
     assert_eq!(patch::check_patch_scope(b"", &paths(&[])), Ok(()));
     assert_eq!(patch::check_patch_scope(b" \n\t", &paths(&[])), Ok(()));
 }
+
+#[test]
+fn git_resolves_ambiguous_spaced_rename_paths() {
+    // Both sides contain " b/", so a naive split of the `diff --git` line
+    // cannot tell the two names apart. Git can, and its answer is used.
+    let patch = "diff --git a/one b/two.txt b/one b/two.txt\n\
+similarity index 100%\n\
+rename from one b/two.txt\n\
+rename to one b/two.txt\n";
+    assert_eq!(
+        patch::parse_patch_paths(patch.as_bytes()),
+        Ok(vec!["one b/two.txt".to_string()])
+    );
+}
+
+#[test]
+fn non_ascii_quoted_paths_are_decoded() {
+    let patch = "diff --git \"a/\\346\\226\\207 \\346\\241\\243.txt\" \"b/\\346\\226\\207 \\346\\241\\243.txt\"\n\
+new file mode 100644\n\
+index 0000000..1111111\n\
+--- /dev/null\n\
++++ \"b/\\346\\226\\207 \\346\\241\\243.txt\"\n\
+@@ -0,0 +1 @@\n\
++x\n";
+    let paths = patch::parse_patch_paths(patch.as_bytes()).expect("parse");
+    assert_eq!(paths, vec!["文 档.txt".to_string()]);
+    let allowed = vec!["文 档.txt".to_string()];
+    assert_eq!(patch::check_patch_scope(patch.as_bytes(), &allowed), Ok(()));
+}

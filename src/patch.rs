@@ -1,6 +1,8 @@
 //! Unified-diff path parsing and `allowedPaths` scope checking.
 
 use std::collections::HashSet;
+use std::io::Write as _;
+use std::process::{Command, Stdio};
 
 use crate::error::{ErrorCode, Result, Stage, StageError};
 
@@ -29,15 +31,76 @@ pub fn path_allowed(path: &str, allowed: &[String]) -> bool {
 
 /// Extracts the repository-relative paths touched by a unified diff.
 ///
-/// - Recognizes `diff --git a/x b/y`, traditional `--- a/x` / `+++ b/y` file
-///   headers, `rename from` / `rename to`, and `copy from` / `copy to` lines.
-/// - Tracks each `@@ -l,s +l,s @@` hunk until both line counts are consumed, so
-///   a traditional multi-file diff without `diff --git` headers is parsed in
-///   full: the second file's `---`/`+++` header is not mistaken for hunk
-///   content. A line such as `--- x` inside a hunk is content.
-/// - Strips the `a/` and `b/` prefixes and maps `/dev/null` to no path.
-/// - Returns each path once, in first-seen order.
+/// `git apply --numstat -z` is the authority whenever it can parse the patch:
+/// it resolves ambiguous `diff --git` splits, C-quoted names and non-ASCII
+/// paths exactly as `git apply` does. The textual parser below is only the
+/// fallback for bytes git refuses to read, which cannot be applied either.
+///
+/// The fallback recognizes `diff --git a/x b/y`, traditional `--- a/x` /
+/// `+++ b/y` headers, `rename from` / `rename to` and `copy from` / `copy to`,
+/// and tracks each `@@ -l,s +l,s @@` hunk so a later file header is not read as
+/// content. Both paths strip the `a/`/`b/` prefixes, drop `/dev/null` and
+/// return each path once in first-seen order.
 pub fn parse_patch_paths(bytes: &[u8]) -> Result<Vec<String>> {
+    if let Some(paths) = git_apply_paths(bytes) {
+        return Ok(paths);
+    }
+    parse_patch_paths_textual(bytes)
+}
+
+/// Asks git for the paths a patch touches.
+///
+/// Returns `None` when git is unavailable or rejects the patch so the caller
+/// falls back to the textual parser.
+fn git_apply_paths(bytes: &[u8]) -> Option<Vec<String>> {
+    if bytes.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut child = Command::new("git")
+        .args(["apply", "--numstat", "-z", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+    {
+        let mut stdin = child.stdin.take()?;
+        stdin.write_all(bytes).ok()?;
+    }
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    // `--numstat` only names the destination of a rename or copy, so the
+    // source names come first from the `rename from` / `copy from` headers.
+    let text = String::from_utf8_lossy(bytes);
+    for line in text.lines() {
+        if let Some(source) = line
+            .strip_prefix("rename from ")
+            .or_else(|| line.strip_prefix("copy from "))
+        {
+            push_path(source, false, &mut paths, &mut seen);
+        }
+    }
+    for record in output.stdout.split(|byte| *byte == 0) {
+        if record.is_empty() {
+            continue;
+        }
+        let record = String::from_utf8_lossy(record);
+        let Some((_, path)) = record.split_once('\t') else {
+            continue;
+        };
+        let Some((_, path)) = path.split_once('\t') else {
+            continue;
+        };
+        push_path(path, false, &mut paths, &mut seen);
+    }
+    Some(paths)
+}
+
+fn parse_patch_paths_textual(bytes: &[u8]) -> Result<Vec<String>> {
     let text = std::str::from_utf8(bytes).map_err(|error| {
         StageError::new(
             Stage::Internal,
@@ -236,7 +299,8 @@ pub fn check_patch_scope(patch: &[u8], allowed: &[String]) -> Result<()> {
 }
 
 fn push_path(token: &str, diff_prefix: bool, paths: &mut Vec<String>, seen: &mut HashSet<String>) {
-    let token = token.trim_matches('"');
+    let decoded = decode_quoted(token);
+    let token = decoded.as_str();
     if token == "/dev/null" {
         return;
     }
@@ -258,4 +322,70 @@ fn push_path(token: &str, diff_prefix: bool, paths: &mut Vec<String>, seen: &mut
 
 fn normalize_path(value: &str) -> String {
     value.replace('\\', "/")
+}
+
+/// Decodes a Git C-quoted path (`"a/\346\226\207.txt"`).
+///
+/// Unquoted tokens are returned unchanged. `\t`, `\n`, `\r`, `\"`, `\\` and
+/// three-digit octal escapes are decoded; anything else is kept verbatim so a
+/// malformed token still fails closed through the allow list.
+fn decode_quoted(token: &str) -> String {
+    let Some(inner) = token
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return token.to_string();
+    };
+    let bytes = inner.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' && index + 1 < bytes.len() {
+            match bytes[index + 1] {
+                b't' => {
+                    out.push(b'\t');
+                    index += 2;
+                    continue;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    index += 2;
+                    continue;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    index += 2;
+                    continue;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    index += 2;
+                    continue;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    index += 2;
+                    continue;
+                }
+                b'0'..=b'7' if index + 3 < bytes.len() => {
+                    let digits = &bytes[index + 1..index + 4];
+                    let octal = digits.iter().try_fold(0u32, |value, digit| {
+                        (b'0'..=b'7')
+                            .contains(digit)
+                            .then(|| value * 8 + u32::from(digit - b'0'))
+                    });
+                    if let Some(value) = octal.filter(|value| *value <= 0xff) {
+                        out.push(value as u8);
+                        index += 4;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(out)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
