@@ -620,19 +620,23 @@ fn assert_container_run(label: &str, outcome: &GradeOutcome, observed: &Observat
     );
     assert_eq!(
         observed.materials,
-        vec![Ok::<bool, CommandFailure>(true)],
-        "{label}: /grading must reject writes by the grading user"
+        vec![
+            Ok::<bool, CommandFailure>(true),
+            Ok::<bool, CommandFailure>(true)
+        ],
+        "{label}: /grading and /inputs must reject writes by the grading user"
     );
     assert!(
         observed.root_execs.iter().any(|call| {
             call.container == container
-                && call.command.len() >= 4
+                && call.command.len() >= 5
                 && call.command[0] == "chmod"
                 && call.command[1] == "-R"
                 && call.command[2] == "a-w"
                 && call.command[3] == "/grading"
+                && call.command[4] == "/inputs"
         }),
-        "{label}: /grading must be sealed read-only as root before the write probe"
+        "{label}: both roots must be sealed read-only as root before the write probe"
     );
     assert!(
         observed.probes >= 1,
