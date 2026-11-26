@@ -24,6 +24,12 @@ use rpatchtrial::grading::{self, GradeOutcome};
 use rpatchtrial::record::{self, CandidateKind, CheckStatus, Cleanup, Outcome};
 use rpatchtrial::task;
 
+/// `git apply` strips one path component (`-p1`), so this header names the
+/// allowed `src/newfile.py` while the file actually lands at the repository
+/// root; only the applied-scope check can see that.
+const PREFIXED_NEW_FILE_PATCH: &str =
+    "--- /dev/null\n+++ src/newfile.py\n@@ -0,0 +1 @@\n+print('hidden')\n";
+
 fn assert_written(outcome: &GradeOutcome) {
     assert_eq!(
         outcome.record.validate(),
@@ -237,17 +243,19 @@ fn patch_apply_failure_is_failed_exit_one_and_cleans_up() {
 }
 
 #[test]
-fn applied_patch_scope_is_reverified_in_the_worktree() {
+fn host_applied_scope_rejects_paths_the_declared_headers_hide() {
     let fixture = TaskFixture::new();
-    let patch = fixture.write_patch("applicable.patch", APPLICABLE_PATCH);
-    let runner = fake_runner(&fixture.commit, &results_all_pass()).with_exec(FakeExec::stdout(
-        "status --porcelain",
-        "?? tests/test_shipping.py\0",
-    ));
+    let mut value = fixture.task_value();
+    value["allowedPaths"] = serde_json::json!(["src/shipping.py", "src/newfile.py"]);
+    fixture.write_task_json(&value);
+    let patch = fixture.write_patch("prefixed.patch", PREFIXED_NEW_FILE_PATCH);
 
+    let runner = fake_runner(&fixture.commit, &results_all_pass());
     let outcome = grading::grade(&fixture.patch_request(&patch), &runner)
-        .expect("an out-of-scope worktree change writes a record");
+        .expect("the applied-scope check writes a record");
     assert_written(&outcome);
+
+    assert_eq!(outcome.exit_code, 1);
     assert_eq!(
         stage_of(&outcome),
         (Some(Stage::PatchScope), Some(ErrorCode::PathNotAllowed), 1)
@@ -259,22 +267,74 @@ fn applied_patch_scope_is_reverified_in_the_worktree() {
             .record
             .error
             .as_ref()
-            .map(|error| error.message.contains("tests/test_shipping.py")),
+            .map(|error| error.message.contains("newfile.py")),
         Some(true),
-        "the untracked out-of-scope path must be named"
+        "the applied out-of-scope path must be named"
     );
     assert_eq!(
         outcome.record.cleanup,
         Cleanup::not_attempted(),
-        "patch-scope records carry no container facts"
+        "the scope decision must happen before a container exists"
     );
     assert_eq!(outcome.record.environment.container_id, None);
+    assert_eq!(outcome.record.environment.image_id, None);
     assert_eq!(outcome.record.environment.baseline_sha, None);
-    assert!(outcome.record.warnings.is_empty());
+    assert!(
+        runner.copied_inputs().is_empty(),
+        "no staged input may reach a container"
+    );
 }
 
 #[test]
-fn ignored_worktree_changes_are_rejected_too() {
+fn container_scope_contradiction_is_internal_with_container_facts() {
+    let fixture = TaskFixture::new();
+    let patch = fixture.write_patch("applicable.patch", APPLICABLE_PATCH);
+    // The host applied-scope check accepts this patch; the container reports
+    // an untracked out-of-scope path instead.
+    let runner = fake_runner(&fixture.commit, &results_all_pass()).with_exec(FakeExec::stdout(
+        "status --porcelain",
+        "?? tests/test_shipping.py\0",
+    ));
+
+    let outcome = grading::grade(&fixture.patch_request(&patch), &runner)
+        .expect("a container-only scope contradiction writes a record");
+    assert_written(&outcome);
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(
+        stage_of(&outcome),
+        (Some(Stage::Internal), Some(ErrorCode::Internal), 2),
+        "the host check already accepted the applied scope"
+    );
+    assert_eq!(outcome.record.outcome, Outcome::Error);
+    assert!(unexecuted(&outcome.record));
+    assert_eq!(
+        outcome
+            .record
+            .error
+            .as_ref()
+            .map(|error| error.message.contains("tests/test_shipping.py")),
+        Some(true),
+        "the contradicted path must be named"
+    );
+    assert_eq!(
+        outcome.record.environment.container_id.as_deref(),
+        Some("fake-container"),
+        "real container facts must survive the contradiction"
+    );
+    assert_eq!(
+        outcome.record.environment.baseline_sha.as_deref(),
+        Some(fixture.commit.as_str())
+    );
+    assert_eq!(
+        outcome.record.environment.image_id,
+        Some(common::digest('8'))
+    );
+    assert!(outcome.record.cleanup.attempted);
+    assert_eq!(outcome.record.cleanup.container_removed, Some(true));
+}
+
+#[test]
+fn container_ignored_path_contradiction_is_internal_too() {
     let fixture = TaskFixture::new();
     let patch = fixture.write_patch("applicable.patch", APPLICABLE_PATCH);
     let runner = fake_runner(&fixture.commit, &results_all_pass()).with_exec(FakeExec::stdout(
@@ -283,13 +343,26 @@ fn ignored_worktree_changes_are_rejected_too() {
     ));
 
     let outcome = grading::grade(&fixture.patch_request(&patch), &runner)
-        .expect("an ignored out-of-scope write writes a record");
+        .expect("an ignored container-only write writes a record");
     assert_written(&outcome);
     assert_eq!(
         stage_of(&outcome),
-        (Some(Stage::PatchScope), Some(ErrorCode::PathNotAllowed), 1)
+        (Some(Stage::Internal), Some(ErrorCode::Internal), 2)
     );
     assert!(unexecuted(&outcome.record));
+    assert_eq!(
+        outcome.record.environment.container_id.as_deref(),
+        Some("fake-container")
+    );
+    assert_eq!(outcome.record.cleanup.container_removed, Some(true));
+    assert_eq!(
+        outcome
+            .record
+            .error
+            .as_ref()
+            .map(|error| error.message.contains("tests/ignored.py")),
+        Some(true)
+    );
 }
 
 #[test]

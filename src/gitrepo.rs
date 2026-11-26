@@ -213,6 +213,47 @@ fn git(repo: &Path, args: &[&str]) -> Result<Output> {
     run(repo, args)
 }
 
+/// Applies `patch` to the work tree at `workdir` (`git apply` without index).
+///
+/// `Ok(false)` means Git refused the patch; the caller leaves that verdict to
+/// the container so the record stays `patch-apply`. Only a Git invocation that
+/// cannot run or report is an error (`internal`).
+pub fn apply_patch(workdir: &Path, patch: &Path) -> Result<bool> {
+    let patch_text = patch.to_string_lossy();
+    let output = git(workdir, &["apply", "--whitespace=nowarn", &patch_text])?;
+    Ok(output.status.success())
+}
+
+/// Changed, untracked and ignored paths after a host patch application.
+///
+/// Runs `git status --porcelain=v1 -z --untracked-files=all --ignored=matching`
+/// and returns the raw NUL-separated output for the scope parser in
+/// [`crate::grading`].
+pub fn status_paths(workdir: &Path) -> Result<String> {
+    let output = git(
+        workdir,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=matching",
+        ],
+    )?;
+    if !output.status.success() {
+        return Err(StageError::new(
+            Stage::Internal,
+            ErrorCode::Internal,
+            format!(
+                "git status failed in {}: {}",
+                workdir.display(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 fn run(dir: &Path, args: &[&str]) -> Result<Output> {
     Command::new("git")
         .current_dir(dir)

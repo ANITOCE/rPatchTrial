@@ -984,6 +984,18 @@ fn run_grading(
         return complete(record, record_dir, files, started_at, started);
     }
 
+    // Decide the applied patch scope on the host, before a container exists.
+    // An out-of-scope working tree is then a truthful `patch-scope` record.
+    if let Some(patch) = &staged.candidate_patch {
+        match host_applied_patch_scope(&host_clone, patch, &task.allowed_paths) {
+            Ok(None) => {}
+            Ok(Some(error)) | Err(error) => {
+                apply_failure(&mut record, &error);
+                return complete(record, record_dir, files, started_at, started);
+            }
+        }
+    }
+
     record.environment.image_id = Some(image.id);
     record.environment.image_platform = Some(image.platform);
     let docker_environment = runner.environment();
@@ -1049,12 +1061,22 @@ fn run_grading(
                 record, record_dir, files, started_at, started, runner, &container, error,
             );
         }
+        // Defense in depth. The host check already decided the applied scope,
+        // so an out-of-scope path here contradicts it and is an internal error
+        // with the real container facts instead of a cleared `patch-scope`.
         if let Err(error) = verify_applied_patch_scope(runner, &container, task) {
-            if error.stage == Stage::PatchScope {
-                return fail_scope_after_apply(
-                    record, record_dir, files, started_at, started, runner, &container, error,
-                );
-            }
+            let error = if error.stage == Stage::PatchScope {
+                StageError::new(
+                    Stage::Internal,
+                    ErrorCode::Internal,
+                    format!(
+                        "container worktree contradicts the host applied-scope check: {}",
+                        error.message
+                    ),
+                )
+            } else {
+                error
+            };
             return fail_container(
                 record, record_dir, files, started_at, started, runner, &container, error,
             );
@@ -1631,12 +1653,13 @@ fn patch_apply_error(message: impl Into<String>) -> StageError {
     StageError::new(Stage::PatchApply, ErrorCode::PatchApplyFailed, message)
 }
 
-/// Re-checks `allowedPaths` against the working tree after `git apply`.
+/// Defense-in-depth scope check inside the container after `git apply`.
 ///
-/// The pre-container check parses the diff text; this guard asks Git for the
-/// paths that actually changed, including untracked and ignored new files, so
-/// a patch that hides files from the textual check is still rejected as
-/// `patch-scope` / `path-not-allowed` before any grading command runs.
+/// The authoritative decision is [`host_applied_patch_scope`], which runs
+/// before the container exists. This guard asks the container's working tree
+/// for the paths that actually changed, including untracked and ignored new
+/// files. A mismatch against the host verdict is reported by the caller as
+/// `internal`; a probe failure is also `internal`.
 fn verify_applied_patch_scope(
     runner: &dyn ContainerRunner,
     container: &ContainerId,
@@ -1673,6 +1696,30 @@ fn verify_applied_patch_scope(
         ));
     }
     patch::validate_scope(&parse_status_paths(&output.stdout), &task.allowed_paths)
+}
+
+/// Applies the staged candidate patch to the host clone and validates the
+/// paths Git actually changed.
+///
+/// - `Ok(None)` — the patch applied and every changed path is allowed, or the
+///   patch does not apply on the host (that verdict stays with the container
+///   so the record is still `patch-apply` / `patch-apply-failed`).
+/// - `Ok(Some(error))` — the applied diff leaves `allowedPaths`, recorded as
+///   `patch-scope` / `path-not-allowed` before a container exists.
+/// - `Err(error)` — Git could not report the applied scope (`internal`).
+fn host_applied_patch_scope(
+    clone: &Path,
+    patch: &Path,
+    allowed: &[String],
+) -> Result<Option<StageError>> {
+    if !gitrepo::apply_patch(clone, patch)? {
+        return Ok(None);
+    }
+    let status = gitrepo::status_paths(clone)?;
+    match patch::validate_scope(&parse_status_paths(&status), allowed) {
+        Ok(()) => Ok(None),
+        Err(error) => Ok(Some(error)),
+    }
 }
 
 /// Extracts changed paths from `git status --porcelain=v1 -z` output.
@@ -1712,40 +1759,6 @@ fn fail_container(
 ) -> Result<GradeOutcome> {
     let cleanup = CleanupResult::from_remove(runner.remove(container));
     docker::apply_cleanup(&mut record, &cleanup);
-    apply_failure(&mut record, &error);
-    complete(record, record_dir, files, started_at, started)
-}
-
-/// Records a `patch-scope` breach found inside the container.
-///
-/// The approved record contract requires every `patch-scope` record to carry
-/// no Docker/container facts and `cleanup.attempted=false`, even though this
-/// guard runs after `git apply`. The container is still removed and a removal
-/// failure stays visible as a warning.
-#[allow(clippy::too_many_arguments)]
-fn fail_scope_after_apply(
-    mut record: GradeRecord,
-    record_dir: &Path,
-    files: Vec<PendingArtifact>,
-    started_at: SystemTime,
-    started: Instant,
-    runner: &dyn ContainerRunner,
-    container: &ContainerId,
-    error: StageError,
-) -> Result<GradeOutcome> {
-    let cleanup = CleanupResult::from_remove(runner.remove(container));
-    if let Some(message) = cleanup.message.clone() {
-        record
-            .warnings
-            .push(format!("late patch-scope container cleanup: {message}"));
-    }
-    record.environment.docker_context = None;
-    record.environment.docker_server_version = None;
-    record.environment.image_id = None;
-    record.environment.image_platform = None;
-    record.environment.baseline_sha = None;
-    record.environment.container_id = None;
-    record.cleanup = record::Cleanup::not_attempted();
     apply_failure(&mut record, &error);
     complete(record, record_dir, files, started_at, started)
 }
