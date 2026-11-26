@@ -87,6 +87,19 @@ fn early_task_parse_error_records_without_task_or_checks() {
         outcome.record.task_source.is_some(),
         "taskSource stays available when the file can be read"
     );
+    assert_eq!(
+        fs::read(outcome.record_dir.join("task.json")).expect("task snapshot"),
+        b"{ this is not json",
+        "the parse-error snapshot must reuse the bytes that were read"
+    );
+    assert_eq!(
+        outcome
+            .record
+            .task_source
+            .as_ref()
+            .and_then(|source| source.digest.as_deref()),
+        Some(digest::sha256_digest(b"{ this is not json").as_str())
+    );
     assert_eq!(outcome.record.outcome, Outcome::Error);
     assert_eq!(outcome.record.cleanup, Cleanup::not_attempted());
     assert_eq!(outcome.record.environment.image_id, None);
