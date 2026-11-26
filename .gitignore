@@ -34,3 +34,4 @@ rustc-ice-*.txt
 
 # Local grading records
 /runs/
+/docs/templates/
