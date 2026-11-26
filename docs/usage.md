@@ -38,7 +38,7 @@ cargo run -- grade --task $task --candidate tasks/shipping-threshold/patches/ref
 rpatchtrial task validate --task <task.json> [--json]
 ```
 
-校验任务记录的结构、路径、基准提交可解析性、镜像存在性与平台、评分素材摘要。成功退出 `0`，失败退出 `2`；不创建容器，不写记录。
+校验任务记录的结构、题面文件与基准仓库锚点、基准提交可解析性、镜像存在性与平台、评分素材摘要。题面文件必须存在且为普通文件，基准仓库必须为现存 Git 工作树根目录，否则记 `task-input`/`anchor-invalid`。成功退出 `0`，失败退出 `2`；不创建容器，不写记录。
 
 `--json` 成功输出：
 
@@ -78,7 +78,7 @@ rpatchtrial grade --task <task.json> (--candidate <patch-file> | --baseline)
 
 行为：
 
-1. 解析并校验任务输入；失败退出 `2`，记录 `task-input`（任务未解析时 `task` 与 `checks` 为空）。
+1. 解析并校验任务输入（含题面文件与基准仓库锚点，锚点不可用记 `task-input`/`anchor-invalid`）；失败退出 `2`，记录 `task-input`（任务未解析时 `task` 与 `checks` 为空）。
 2. 校验基准提交存在且被引用包含，在宿主克隆 `git bundle --all` 并确认可检出固定提交（不可检出记 `task-input`/`baseline-unreachable`），再校验镜像摘要与平台、评分素材摘要；均在任何容器创建前完成，失败退出 `2`，记录 `task-input` 或 `environment`。
 3. 检查补丁范围；越界退出 `1`，记录 `patch-scope`（`outcome=failed`，不执行检查）。补丁应用后再按 `git status` 复核工作树实际改动（含未跟踪与被忽略的新文件），仍越界时同样记 `patch-scope`/`path-not-allowed`。
 4. 以 `--pull=never --platform linux/amd64` 启动容器（期限 10 秒），以被测身份检查 `/workspace/.ready` 与写权限（探针期限 10 秒）。
@@ -87,7 +87,7 @@ rpatchtrial grade --task <task.json> (--candidate <patch-file> | --baseline)
 7. 应用补丁；无法应用退出 `1`，记录 `patch-apply`（`outcome=failed`，不执行检查）。
 8. 把 `grading.resultsPath` 代入 `entrypoint` 的 `{results}` 后执行评分命令，并从同一路径读取结果。评分入口必须退出 `0`；非零退出即使结果完整也退出 `2`，记录 `grading-incomplete`/`entrypoint-nonzero`，保留原始结果但不形成候选结论。
 9. 全部检查执行且通过退出 `0`；全部执行且有失败退出 `1`。
-10. 无论结果，清理容器（期限 10 秒）并写入新记录。清理失败或超时只追加 `warnings` 与 `cleanup`，不改变主阶段；记录本身无法写入时退出 `70`。
+10. 无论结果，清理容器（期限 10 秒）并写入新记录。清理失败或超时只追加 `warnings` 与 `cleanup`，不改变主阶段；任务快照、候选补丁快照或逐项结果等必需证据制品无法写入时退出 `70`，不写出 `record.json`；`stdout.log`/`stderr.log` 写入失败只追加警告。记录本身无法写入时同样退出 `70`。
 
 人类可读摘要写入 stdout，诊断写入 stderr。`grade` 成功写出记录后至少输出：
 
@@ -141,7 +141,7 @@ rpatchtrial regrade --record <record-dir>
 
 第 1–6 项任一失败退出 `2`，记录 `regrade-input`（对应 `error.code`），不创建容器。固定输入核对（基准提交可解析且被引用包含、镜像与平台可用、素材摘要匹配）失败同样记 `regrade-input`；仅 Docker 守护进程不可用记 `environment`/`docker-unavailable`。
 
-校验通过后复用保存的任务与候选执行评分，写入新记录：`kind` 为 `regrade`，`parentRecordId` 指向原 `recordId`，并复制 `taskSource`、任务快照与候选快照。原记录保持不变，新记录本身可再次重判。
+校验通过后复用保存的任务与候选执行评分，写入新记录：`kind` 为 `regrade`，`parentRecordId` 指向原 `recordId`，并复制 `taskSource`、任务快照与候选快照。原记录保持不变，新记录本身可再次重判。原记录中的候选或 `taskSource` 元数据不符合记录 Schema 时（例如 `kind=patch` 却缺少文件名、大小或摘要），不会原样复制：重判按 `candidate-missing`/`candidate-mismatch` 等输入缺失或不匹配处理，新记录中不可用的字段记为 null。
 
 `artifacts.dir` 相对记录目录解析，`"."` 表示记录目录本身；`--record` 只接受规范路径 `<records-dir>/<recordId>`，不能直接把 `artifacts.dir` 当作路径参数。
 
@@ -186,6 +186,8 @@ rpatchtrial regrade --record <record-dir>
 | `stderr.log` | 评分入口标准错误。 |
 
 `recordId` 为 UTC 时间戳 + 任务 ID + 6 位十六进制；任务未解析时任务 ID 记为 `unknown`。
+
+`task.json`（任务已解析时）、`candidate.patch`（`kind=patch` 时）与 `results.jsonl`（已取得逐项结果时）是必需证据制品：任一无法写入即退出 `70`，不写出 `record.json`。`stdout.log` 与 `stderr.log` 为可选制品，写入失败只追加 `warnings`，且 `artifacts` 只记录实际写入成功的文件名。
 
 ### 8.2 字段
 

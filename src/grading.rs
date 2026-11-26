@@ -1803,6 +1803,21 @@ enum ArtifactField {
     Evidence,
 }
 
+impl ArtifactField {
+    /// `true` when the record cannot be audited or regraded without the file.
+    ///
+    /// The task snapshot (`Evidence`) is required whenever the record names a
+    /// parsed task, the patch snapshot whenever a patch candidate is graded and
+    /// the results file whenever results were captured. Logs stay optional.
+    fn is_required(&self, record: &GradeRecord) -> bool {
+        match self {
+            ArtifactField::Evidence => record.task.is_some(),
+            ArtifactField::Patch | ArtifactField::Results => true,
+            ArtifactField::Stdout | ArtifactField::Stderr => false,
+        }
+    }
+}
+
 struct PendingArtifact {
     name: String,
     field: ArtifactField,
@@ -1848,6 +1863,7 @@ fn complete(
     }
     for artifact in files {
         let path = record_dir.join(&artifact.name);
+        let required = artifact.field.is_required(&record);
         match fs::write(&path, &artifact.bytes) {
             Ok(()) => match artifact.field {
                 ArtifactField::Patch => record.artifacts.patch = Some(artifact.name),
@@ -1856,6 +1872,16 @@ fn complete(
                 ArtifactField::Stderr => record.artifacts.stderr = Some(artifact.name),
                 ArtifactField::Evidence => {}
             },
+            Err(error) if required => {
+                return Err(StageError::new(
+                    Stage::Internal,
+                    ErrorCode::Internal,
+                    format!(
+                        "cannot write required grading artifact {}: {error}",
+                        path.display()
+                    ),
+                ));
+            }
             Err(error) => record
                 .warnings
                 .push(format!("cannot write artifact {}: {error}", path.display())),
@@ -1912,6 +1938,108 @@ impl Drop for StagingDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn blocked_record_dir(artifact: &str) -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let dir = temp.path().join("record");
+        fs::create_dir_all(dir.join(artifact)).expect("blocking directory");
+        (temp, dir)
+    }
+
+    fn base_test_record() -> GradeRecord {
+        base_record(
+            "20260101T000000Z-shipping-threshold-abcdef".to_string(),
+            "2026-01-01T00:00:00Z".to_string(),
+        )
+    }
+
+    fn anchor_failure(record: &mut GradeRecord) {
+        apply_failure(
+            record,
+            &StageError::new(Stage::TaskInput, ErrorCode::AnchorInvalid, "broken anchor"),
+        );
+    }
+
+    #[test]
+    fn required_task_snapshot_write_failure_is_fatal() {
+        let (_temp, dir) = blocked_record_dir(TASK_SNAPSHOT_ARTIFACT);
+        let mut record = base_test_record();
+        record.task = Some(TaskSnapshot {
+            task_id: "shipping-threshold".to_string(),
+            task_version: "1.0.0".to_string(),
+            baseline_commit: "0".repeat(40),
+            image_reference: "rust:1.91.1".to_string(),
+            image_digest: digest::sha256_digest(b"image"),
+            image_platform: "linux/amd64".to_string(),
+            tests_digest: digest::sha256_digest(b"tests"),
+        });
+        anchor_failure(&mut record);
+        let files = vec![PendingArtifact::evidence(
+            TASK_SNAPSHOT_ARTIFACT,
+            b"{}\n".to_vec(),
+        )];
+
+        let error = complete(record, &dir, files, SystemTime::now(), Instant::now())
+            .expect_err("the task snapshot is required evidence");
+        assert_eq!(
+            (error.stage, error.code),
+            (Stage::Internal, Some(ErrorCode::Internal))
+        );
+        assert!(
+            !dir.join("record.json").exists(),
+            "a record whose required evidence is missing must not be emitted"
+        );
+    }
+
+    #[test]
+    fn required_candidate_snapshot_write_failure_is_fatal() {
+        let (_temp, dir) = blocked_record_dir(PATCH_ARTIFACT);
+        let mut record = base_test_record();
+        record.candidate = Some(Candidate::patch(
+            PATCH_ARTIFACT,
+            digest::sha256_digest(b"diff"),
+            4,
+        ));
+        anchor_failure(&mut record);
+        let files = vec![PendingArtifact::new(
+            PATCH_ARTIFACT,
+            ArtifactField::Patch,
+            b"diff".to_vec(),
+        )];
+
+        let error = complete(record, &dir, files, SystemTime::now(), Instant::now())
+            .expect_err("the candidate snapshot is required evidence");
+        assert_eq!(
+            (error.stage, error.code),
+            (Stage::Internal, Some(ErrorCode::Internal))
+        );
+        assert!(!dir.join("record.json").exists());
+    }
+
+    #[test]
+    fn optional_log_write_failure_only_warns() {
+        let (_temp, dir) = blocked_record_dir(STDOUT_ARTIFACT);
+        let mut record = base_test_record();
+        record.candidate = Some(Candidate::baseline());
+        anchor_failure(&mut record);
+        let files = vec![PendingArtifact::new(
+            STDOUT_ARTIFACT,
+            ArtifactField::Stdout,
+            b"logged\n".to_vec(),
+        )];
+
+        let outcome = complete(record, &dir, files, SystemTime::now(), Instant::now())
+            .expect("optional artifacts must not be fatal");
+        assert_eq!(outcome.record.validate(), Ok(()));
+        assert!(
+            outcome.record.artifacts.stdout.is_none(),
+            "artifacts must only name written files"
+        );
+        assert_eq!(outcome.record.warnings.len(), 1);
+        assert!(outcome.record.warnings[0].contains(STDOUT_ARTIFACT));
+        assert!(dir.join("record.json").is_file());
+        assert!(!dir.join(STDOUT_ARTIFACT).is_file());
+    }
 
     #[test]
     fn bundle_clone_stage_maps_to_the_record_kind() {

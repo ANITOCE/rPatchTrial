@@ -38,7 +38,7 @@ cargo run -- grade --task $task --candidate tasks/shipping-threshold/patches/ref
 rpatchtrial task validate --task <task.json> [--json]
 ```
 
-Validates task structure, paths, baseline commit resolvability, image presence and platform, and the grading materials digest. Exits `0` on success and `2` on failure; it neither creates containers nor writes records.
+Validates task structure, the problem-statement and baseline-repository anchors, baseline commit resolvability, image presence and platform, and the grading materials digest. The problem statement must be an existing regular file and the baseline repository must be the root of an existing Git work tree; otherwise the result is `task-input`/`anchor-invalid`. Exits `0` on success and `2` on failure; it neither creates containers nor writes records.
 
 `--json` success output:
 
@@ -78,7 +78,7 @@ rpatchtrial grade --task <task.json> (--candidate <patch-file> | --baseline)
 
 Behavior:
 
-1. Parse and validate the task input; failure exits `2` and records `task-input` (`task` and `checks` are empty when the task cannot be parsed).
+1. Parse and validate the task input, including the problem-statement and baseline-repository anchors (an unusable anchor is `task-input`/`anchor-invalid`); failure exits `2` and records `task-input` (`task` and `checks` are empty when the task cannot be parsed).
 2. Validate that the baseline commit exists and is referenced, clone the `git bundle --all` on the host and prove the fixed commit checks out (a commit the bundle cannot carry is `task-input`/`baseline-unreachable`), then the image digest and platform and the grading materials digest; all of this happens before any container exists, and failure exits `2` with `task-input` or `environment`.
 3. Check the patch scope; an out-of-scope patch exits `1` and records `patch-scope` (`outcome=failed`, no checks executed). After the patch is applied, the actually changed worktree paths (including untracked and ignored new files) are re-checked with `git status`, and a remaining out-of-scope path is still `patch-scope`/`path-not-allowed`.
 4. Start the container with `--pull=never --platform linux/amd64` (10-second deadline) and probe `/workspace/.ready` and write access as the task user (10-second deadline).
@@ -87,7 +87,7 @@ Behavior:
 7. Apply the patch; a patch that cannot apply exits `1` and records `patch-apply` (`outcome=failed`, no checks executed).
 8. Substitute `grading.resultsPath` for `{results}` in `entrypoint`, run the grading command and read results from the same path. The grading entrypoint must exit `0`; a non-zero exit exits `2` with `grading-incomplete`/`entrypoint-nonzero` even when complete results exist, keeping the raw results but producing no candidate verdict.
 9. Exit `0` when every check ran and passed; exit `1` when every check ran and at least one failed.
-10. Regardless of the result, remove the container (10-second deadline) and write a new record. Cleanup failures or timeouts only append to `warnings` and `cleanup` without changing the main stage; an unwritable record exits `70`.
+10. Regardless of the result, remove the container (10-second deadline) and write a new record. Cleanup failures or timeouts only append to `warnings` and `cleanup` without changing the main stage; when a required evidence artifact (the task snapshot, the candidate patch snapshot or the per-check results) cannot be written, the command exits `70` and emits no `record.json`; failed `stdout.log`/`stderr.log` writes only append warnings. An unwritable record also exits `70`.
 
 The human-readable summary goes to stdout and diagnostics go to stderr. After writing a record, `grade` prints at least:
 
@@ -141,7 +141,7 @@ Regrade validates in this order:
 
 Any failure in steps 1–6 exits `2` with `regrade-input` (and the matching `error.code`) and creates no container. Fixed-input checks (baseline commit resolvable and referenced, image and platform available, materials digest matching) also record `regrade-input` when they fail; only an unavailable Docker daemon records `environment`/`docker-unavailable`.
 
-When validation passes, the saved task and candidate are graded again and a new record is written: `kind` is `regrade`, `parentRecordId` points at the original `recordId`, and `taskSource`, the task snapshot and the candidate snapshot are copied. The original record is untouched and the new record can itself be regraded.
+When validation passes, the saved task and candidate are graded again and a new record is written: `kind` is `regrade`, `parentRecordId` points at the original `recordId`, and `taskSource`, the task snapshot and the candidate snapshot are copied. The original record is untouched and the new record can itself be regraded. Candidate or `taskSource` metadata in the original record that the record Schema rejects (for example `kind=patch` without a file name, size or digest) is never copied verbatim: the regrade reports it as a missing or mismatching input (`candidate-missing`/`candidate-mismatch`) and stores the unusable field as null in the new record.
 
 `artifacts.dir` resolves relative to the record directory; `"."` means the record directory itself. `--record` only accepts the canonical path `<records-dir>/<recordId>`; `artifacts.dir` must not be passed directly.
 
@@ -186,6 +186,8 @@ Every grade or regrade creates a new directory `<records-dir>/<recordId>`. A nor
 | `stderr.log` | Grading entrypoint stderr. |
 
 `recordId` is a UTC timestamp, the task ID and six hex digits; an unparsed task uses `unknown` as the task ID.
+
+`task.json` (when the task parsed), `candidate.patch` (when `kind=patch`) and `results.jsonl` (when per-check results were captured) are required evidence artifacts: if any of them cannot be written the command exits `70` and no `record.json` is emitted. `stdout.log` and `stderr.log` are optional; failed writes only append to `warnings`, and `artifacts` only names files that were actually written.
 
 ### 8.2 Fields
 
