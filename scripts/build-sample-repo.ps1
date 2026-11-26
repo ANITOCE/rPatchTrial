@@ -12,16 +12,25 @@ The destination defaults to `target/sample-repos/shipping-threshold`. When
 `task.json` already records a baseline commit, the script fails if the rebuilt
 commit differs from it.
 
+Rebuilding replaces the whole history at the destination, so records written
+against an earlier baseline can no longer be regraded there. An existing
+destination is only replaced with `-Force`; otherwise the script refuses when
+its HEAD differs from the commit `task.json` records.
+
 .PARAMETER Destination
 Repository directory to (re)create. Defaults to the generated path under
 `target/sample-repos`.
+
+.PARAMETER Force
+Replace an existing destination even when its HEAD is a different baseline.
 
 .EXAMPLE
 pwsh -File scripts/build-sample-repo.ps1
 #>
 [CmdletBinding()]
 param(
-    [string]$Destination
+    [string]$Destination,
+    [switch]$Force
 )
 
 Set-StrictMode -Version Latest
@@ -61,6 +70,22 @@ $env:GIT_CONFIG_NOSYSTEM = '1'
 $env:GIT_TERMINAL_PROMPT = '0'
 
 if (Test-Path -LiteralPath $Destination) {
+    $existingHead = ''
+    if (Test-Path -LiteralPath (Join-Path $Destination '.git') -PathType Container) {
+        try {
+            $existingHead = (& git -C $Destination rev-parse HEAD 2>$null | Out-String).Trim()
+        }
+        catch {
+            $existingHead = ''
+        }
+    }
+    $recorded = ''
+    if (Test-Path -LiteralPath $taskFile -PathType Leaf) {
+        $recorded = (Get-Content -LiteralPath $taskFile -Raw | ConvertFrom-Json).baseline.commit
+    }
+    if (-not $Force -and $existingHead -and $recorded -and $existingHead -ne $recorded) {
+        throw "destination $Destination holds baseline $existingHead but task.json records $recorded; records written against the old baseline would stop being regradable. Re-run with -Force to replace the history."
+    }
     Remove-Item -LiteralPath $Destination -Recurse -Force
 }
 New-Item -ItemType Directory -Force -Path $Destination | Out-Null
