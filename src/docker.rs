@@ -10,9 +10,11 @@
 //!   cleanup have the deadlines returned by [`timeout_for`] (10/10/30/10/10/10
 //!   seconds); the grading command uses the task/CLI timeout.
 
+use std::cell::RefCell;
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -455,6 +457,20 @@ pub fn run_args(spec: &ContainerSpec) -> Vec<String> {
     args
 }
 
+/// One recorded [`ContainerRunner::copy_in`] request.
+///
+/// The staging directory is removed once grading returns, so the source
+/// contents are captured at copy time: `bytes` for a file and
+/// `directory_digest` for a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyInCall {
+    pub host: PathBuf,
+    pub dest: String,
+    pub is_dir: bool,
+    pub bytes: Option<Vec<u8>>,
+    pub directory_digest: Option<String>,
+}
+
 /// Deterministic test double: failures are selected up front instead of
 /// depending on a real Docker engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -471,6 +487,8 @@ pub struct FakeRunner {
     pub result_bytes: Vec<u8>,
     /// Replies for [`ContainerRunner::exec`], matched on the joined command.
     pub exec_script: Vec<FakeExec>,
+    /// Every [`ContainerRunner::copy_in`] request, in order.
+    pub copied: Rc<RefCell<Vec<CopyInCall>>>,
 }
 
 /// One scripted [`ContainerRunner::exec`] reply.
@@ -546,6 +564,7 @@ impl FakeRunner {
             container_id: "fake-container".to_string(),
             result_bytes: Vec::new(),
             exec_script: Vec::new(),
+            copied: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -602,6 +621,11 @@ impl FakeRunner {
     pub fn with_exec(mut self, reply: FakeExec) -> Self {
         self.exec_script.push(reply);
         self
+    }
+
+    /// Every recorded `copy_in` request, in order.
+    pub fn copied_inputs(&self) -> Vec<CopyInCall> {
+        self.copied.borrow().clone()
     }
 }
 
@@ -667,9 +691,25 @@ impl ContainerRunner for FakeRunner {
     fn copy_in(
         &self,
         _container: &ContainerId,
-        _host: &Path,
-        _dest: &str,
+        host: &Path,
+        dest: &str,
     ) -> std::result::Result<(), CommandFailure> {
+        let is_dir = host.is_dir();
+        self.copied.borrow_mut().push(CopyInCall {
+            host: host.to_path_buf(),
+            dest: dest.to_string(),
+            is_dir,
+            bytes: if is_dir {
+                None
+            } else {
+                std::fs::read(host).ok()
+            },
+            directory_digest: if is_dir {
+                crate::digest::materials_digest(host).ok()
+            } else {
+                None
+            },
+        });
         match self.failure {
             Some(FakeFailure::Copy) => Err(CommandFailure::TimedOut),
             _ => Ok(()),

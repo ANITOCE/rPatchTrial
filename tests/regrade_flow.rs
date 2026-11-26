@@ -826,6 +826,66 @@ fn image_and_materials_problems_are_regrade_input() {
 }
 
 #[test]
+fn regrade_copies_the_verified_snapshot_candidate_and_materials() {
+    let fixture = TaskFixture::new();
+    let graded = grade_patch(&fixture);
+    let parent_snapshot = fs::read(graded.record_dir.join("task.json")).expect("parent snapshot");
+    let parent_patch = graded.record_dir.join("candidate.patch");
+    let material = fixture.materials.join("run_checks.py");
+    let material_bytes = fs::read(&material).expect("material bytes");
+
+    let runner = runner(&fixture);
+    let outcome = run_regrade(&regrade_request(&fixture, &graded.record_dir), &runner);
+    assert_written(&outcome);
+    assert_eq!(outcome.record.outcome, Outcome::Passed);
+    assert_eq!(
+        fs::read(outcome.record_dir.join("task.json")).expect("new snapshot"),
+        parent_snapshot,
+        "the digest-checked task.json bytes are the bytes written to the new record"
+    );
+
+    let copies = runner.copied_inputs();
+    let patch_copy = copies
+        .iter()
+        .find(|copy| copy.dest == "/grading/candidate.patch")
+        .expect("the candidate patch must be copied");
+    assert_ne!(
+        patch_copy.host, parent_patch,
+        "the container must copy the staged candidate, not the saved record"
+    );
+    assert_eq!(
+        patch_copy.bytes.as_deref(),
+        Some(APPLICABLE_PATCH.as_bytes())
+    );
+    assert_eq!(
+        patch_copy
+            .bytes
+            .as_deref()
+            .map(digest::sha256_digest)
+            .as_deref(),
+        outcome
+            .record
+            .candidate
+            .as_ref()
+            .and_then(|candidate| candidate.sha256.as_deref()),
+        "the copied patch must match the saved size/sha verification"
+    );
+
+    let material_copy = copies
+        .iter()
+        .find(|copy| copy.dest == "/grading/run_checks.py")
+        .expect("the grading materials must be copied");
+    assert_ne!(
+        material_copy.host, material,
+        "the container must copy the staged materials"
+    );
+    assert_eq!(
+        material_copy.bytes.as_deref(),
+        Some(material_bytes.as_slice())
+    );
+}
+
+#[test]
 fn tampered_materials_are_regrade_input() {
     let fixture = TaskFixture::new();
     let graded = grade_patch(&fixture);

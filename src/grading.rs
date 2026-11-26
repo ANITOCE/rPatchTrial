@@ -708,56 +708,30 @@ pub fn regrade(request: &RegradeRequest, runner: &dyn ContainerRunner) -> Result
         );
     }
 
-    if !materials_dir.is_dir() {
-        return fail_regrade(
-            evidence,
-            regrade_error(
-                ErrorCode::TestsDigestMismatch,
-                format!(
-                    "grading materials directory {} is missing",
-                    materials_dir.display()
-                ),
-            ),
-            &request.records_dir,
-            created_at,
-            started_at,
-            started,
-        );
-    }
-    match digest::materials_digest(&materials_dir) {
-        Ok(actual) if actual == parsed.grading.tests_digest => {}
-        Ok(actual) => {
-            return fail_regrade(
-                evidence,
-                regrade_error(
-                    ErrorCode::TestsDigestMismatch,
-                    format!(
-                        "grading materials digest {actual} does not match {}",
-                        parsed.grading.tests_digest
-                    ),
-                ),
-                &request.records_dir,
-                created_at,
-                started_at,
-                started,
-            );
-        }
+    let record_id = ids::new_record_id(&parsed.task_id)?;
+    // Stage the materials and the verified candidate bytes before the record
+    // is assembled, so a failure writes no candidate snapshot and the staged
+    // digest is the one the container will receive.
+    let staged = match stage_inputs(
+        &record_id,
+        RecordKind::Regrade,
+        &materials_dir,
+        &parsed.grading.tests_digest,
+        &candidate_state,
+    ) {
+        Ok(staged) => staged,
         Err(error) => {
             return fail_regrade(
                 evidence,
-                regrade_error(
-                    ErrorCode::TestsDigestMismatch,
-                    format!("cannot verify grading materials: {}", error.message),
-                ),
+                error,
                 &request.records_dir,
                 created_at,
                 started_at,
                 started,
             );
         }
-    }
+    };
 
-    let record_id = ids::new_record_id(&parsed.task_id)?;
     let record_dir = record::record_dir(&request.records_dir, &record_id);
     let mut record = base_record(record_id, created_at);
     record.kind = RecordKind::Regrade;
@@ -791,7 +765,7 @@ pub fn regrade(request: &RegradeRequest, runner: &dyn ContainerRunner) -> Result
         GradingRun {
             task: &parsed,
             repository: &repository,
-            materials_dir: &materials_dir,
+            staged,
             candidate: &candidate_state,
             image,
             timeout_override: request.timeout_seconds,
@@ -827,18 +801,26 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
         Err(error) => return Err(error),
     };
 
-    let anchor = task_anchor(&request.task_file);
-    let loaded = match task::load_task(&request.task_file) {
-        Ok(loaded) => loaded,
+    let bytes = match task::read_task_file(&request.task_file) {
+        Ok(bytes) => bytes,
         Err(error) => {
-            let mut files = Vec::new();
-            if let Ok(bytes) = fs::read(&request.task_file) {
-                files.push(PendingArtifact::evidence(TASK_SNAPSHOT_ARTIFACT, bytes));
-            }
             let record_id = ids::new_record_id(UNKNOWN_TASK_ID)?;
             let dir = record::record_dir(&request.records_dir, &record_id);
             let mut record = base_record(record_id, created_at.clone());
-            record.task_source = anchor;
+            apply_failure(&mut record, &error);
+            return complete(record, &dir, Vec::new(), started_at, started);
+        }
+    };
+    let loaded = match task::load_task_bytes(&request.task_file, &bytes) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            // The snapshot and the anchor describe the bytes that failed to
+            // parse; the file is not read a second time.
+            let record_id = ids::new_record_id(UNKNOWN_TASK_ID)?;
+            let dir = record::record_dir(&request.records_dir, &record_id);
+            let mut record = base_record(record_id, created_at.clone());
+            record.task_source = task::task_source_from_bytes(&request.task_file, &bytes).ok();
+            let files = vec![PendingArtifact::evidence(TASK_SNAPSHOT_ARTIFACT, bytes)];
             apply_failure(&mut record, &error);
             return complete(record, &dir, files, started_at, started);
         }
@@ -857,10 +839,10 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
     record.config = Config::seconds(effective_timeout);
     record.checks = unexecuted_checks(&task.expected_checks);
 
-    let mut files = Vec::new();
-    if let Ok(bytes) = fs::read(&loaded.paths.task_file) {
-        files.push(PendingArtifact::evidence(TASK_SNAPSHOT_ARTIFACT, bytes));
-    }
+    let mut files = vec![PendingArtifact::evidence(
+        TASK_SNAPSHOT_ARTIFACT,
+        loaded.raw_bytes.clone(),
+    )];
 
     if let Err(error) = task.verify_anchors(&request.task_file) {
         apply_failure(&mut record, &error);
@@ -883,12 +865,27 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
         ));
     }
 
-    if let Err(error) = gitrepo::verify_baseline(&loaded.paths.repository, &task.baseline.commit)
-        .and_then(|()| task.verify_files(&request.task_file).map(|_| ()))
-    {
+    if let Err(error) = gitrepo::verify_baseline(&loaded.paths.repository, &task.baseline.commit) {
         apply_failure(&mut record, &error);
         return complete(record, &record_dir, files, started_at, started);
     }
+
+    // Stage the verified bytes before any container exists: the digest is
+    // computed on the staged materials and the container copies the staged
+    // candidate patch and materials, never the user paths.
+    let staged = match stage_inputs(
+        &record.record_id,
+        RecordKind::Grade,
+        &loaded.paths.materials_dir,
+        &task.grading.tests_digest,
+        &candidate_state,
+    ) {
+        Ok(staged) => staged,
+        Err(error) => {
+            apply_failure(&mut record, &error);
+            return complete(record, &record_dir, files, started_at, started);
+        }
+    };
 
     let image = match runner.inspect_image(&task.image.reference) {
         Ok(image) => image,
@@ -932,7 +929,7 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
         GradingRun {
             task: &task,
             repository: &loaded.paths.repository,
-            materials_dir: &loaded.paths.materials_dir,
+            staged,
             candidate: &candidate_state,
             image,
             timeout_override: request.timeout_seconds,
@@ -946,7 +943,7 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
 struct GradingRun<'a> {
     task: &'a TaskRecord,
     repository: &'a Path,
-    materials_dir: &'a Path,
+    staged: StagedInputs,
     candidate: &'a CandidateState,
     image: docker::ImageInspect,
     timeout_override: Option<u64>,
@@ -965,28 +962,22 @@ fn run_grading(
     let GradingRun {
         task,
         repository,
-        materials_dir,
+        staged,
         candidate,
         image,
         timeout_override,
     } = run;
 
-    // Host-side transport first: bundle creation and the host clone check run
-    // before any container exists, so an unreachable baseline is an early
-    // input error without Docker or container facts.
-    let staging = match StagingDir::create(&record.record_id) {
-        Ok(staging) => staging,
-        Err(error) => {
-            apply_failure(&mut record, &error);
-            return complete(record, record_dir, files, started_at, started);
-        }
-    };
-    let bundle = staging.path().join("baseline.bundle");
+    // Host-side transport first: bundle creation, the host clone check and the
+    // applied-patch scope check run before any container exists, so an
+    // unreachable baseline or an out-of-scope patch is an early verdict
+    // without Docker or container facts.
+    let bundle = staged.staging.path().join("baseline.bundle");
     if let Err(error) = gitrepo::create_bundle(repository, &bundle) {
         apply_failure(&mut record, &error);
         return complete(record, record_dir, files, started_at, started);
     }
-    let host_clone = staging.path().join("bundle-clone");
+    let host_clone = staged.staging.path().join("bundle-clone");
     if let Err(error) = gitrepo::verify_bundle_clone(&bundle, &host_clone, &task.baseline.commit) {
         let error = map_input_stage(record.kind, error);
         apply_failure(&mut record, &error);
@@ -1019,7 +1010,13 @@ fn run_grading(
         );
     }
 
-    if let Err(error) = copy_inputs(runner, &container, materials_dir, &bundle, candidate) {
+    if let Err(error) = copy_inputs(
+        runner,
+        &container,
+        &staged.materials,
+        &bundle,
+        staged.candidate_patch.as_deref(),
+    ) {
         return fail_container(
             record, record_dir, files, started_at, started, runner, &container, error,
         );
@@ -1465,12 +1462,17 @@ fn substitute_results(entrypoint: &[String], results_path: &str) -> Vec<String> 
         .collect()
 }
 
+/// Copies the baseline bundle, the staged candidate patch and the staged
+/// grading materials into the container.
+///
+/// Every host path is a staged copy whose bytes or digest were verified
+/// before the container existed; the original user paths are never copied.
 fn copy_inputs(
     runner: &dyn ContainerRunner,
     container: &ContainerId,
     materials_dir: &Path,
     bundle: &Path,
-    candidate: &CandidateState,
+    candidate_patch: Option<&Path>,
 ) -> Result<()> {
     runner
         .copy_in(
@@ -1479,9 +1481,9 @@ fn copy_inputs(
             &format!("{GRADING_ROOT}/baseline.bundle"),
         )
         .map_err(docker::copy_error)?;
-    if let CandidateState::Patch { path, .. } = candidate {
+    if let Some(patch) = candidate_patch {
         runner
-            .copy_in(container, path, &format!("{GRADING_ROOT}/candidate.patch"))
+            .copy_in(container, patch, &format!("{GRADING_ROOT}/candidate.patch"))
             .map_err(docker::copy_error)?;
     }
     let entries = fs::read_dir(materials_dir).map_err(|error| {
@@ -1748,6 +1750,117 @@ fn fail_scope_after_apply(
     complete(record, record_dir, files, started_at, started)
 }
 
+/// Inputs copied into the container, staged before a container exists.
+///
+/// The digest of `materials` and the bytes of `candidate_patch` are exactly
+/// what the container receives, so a concurrent edit of the user paths cannot
+/// make the record, the verified digest and the executed inputs disagree.
+struct StagedInputs {
+    staging: StagingDir,
+    materials: PathBuf,
+    candidate_patch: Option<PathBuf>,
+}
+
+/// Stages the resolved grading materials and the verified candidate bytes.
+///
+/// A materials directory that cannot be staged is a missing input: `grade`
+/// records `task-input` / `materials-missing`, while `regrade` keeps the
+/// approved `regrade-input` / `tests-digest-mismatch` mapping because the
+/// regrade code set has no `materials-missing`.
+fn stage_inputs(
+    record_id: &str,
+    kind: RecordKind,
+    materials_dir: &Path,
+    tests_digest: &str,
+    candidate: &CandidateState,
+) -> Result<StagedInputs> {
+    let staging = StagingDir::create(record_id)?;
+    let missing_code = match kind {
+        RecordKind::Grade => ErrorCode::MaterialsMissing,
+        RecordKind::Regrade => ErrorCode::TestsDigestMismatch,
+    };
+    let materials = staging.path().join("materials");
+    if let Err(message) = copy_materials(materials_dir, &materials) {
+        return Err(staging_error(kind, missing_code, message));
+    }
+    let actual = digest::materials_digest(&materials).map_err(|error| {
+        staging_error(
+            kind,
+            missing_code,
+            format!("cannot verify staged grading materials: {}", error.message),
+        )
+    })?;
+    if actual != tests_digest {
+        return Err(staging_error(
+            kind,
+            ErrorCode::TestsDigestMismatch,
+            format!("grading materials digest {actual} does not match {tests_digest}"),
+        ));
+    }
+    let candidate_patch = match candidate {
+        CandidateState::Baseline => None,
+        CandidateState::Patch { bytes, .. } => {
+            let path = staging.path().join("candidate.patch");
+            fs::write(&path, bytes).map_err(|error| {
+                StageError::new(
+                    Stage::Internal,
+                    ErrorCode::Internal,
+                    format!("cannot stage the candidate patch: {error}"),
+                )
+            })?;
+            Some(path)
+        }
+    };
+    Ok(StagedInputs {
+        staging,
+        materials,
+        candidate_patch,
+    })
+}
+
+fn staging_error(kind: RecordKind, code: ErrorCode, message: String) -> StageError {
+    let stage = match kind {
+        RecordKind::Grade => Stage::TaskInput,
+        RecordKind::Regrade => Stage::RegradeInput,
+    };
+    StageError::new(stage, code, message)
+}
+
+/// Recursively copies a grading materials directory.
+///
+/// Follows symlinks like [`digest::materials_digest`], so the staged tree has
+/// the same file set and bytes as the tree that was digested.
+fn copy_materials(from: &Path, to: &Path) -> std::result::Result<(), String> {
+    if !from.is_dir() {
+        return Err(format!("materials directory {} is missing", from.display()));
+    }
+    fs::create_dir_all(to)
+        .map_err(|error| format!("cannot create staged materials {}: {error}", to.display()))?;
+    let entries = fs::read_dir(from)
+        .map_err(|error| format!("cannot read grading materials {}: {error}", from.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            format!(
+                "cannot read grading materials entry in {}: {error}",
+                from.display()
+            )
+        })?;
+        let source = entry.path();
+        let target = to.join(entry.file_name());
+        if source.is_dir() {
+            copy_materials(&source, &target)?;
+        } else {
+            fs::copy(&source, &target).map_err(|error| {
+                format!(
+                    "cannot stage grading material {}: {error}",
+                    source.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 fn base_record(record_id: String, created_at: String) -> GradeRecord {
     GradeRecord {
         schema_version: 1,
@@ -1783,21 +1896,6 @@ fn apply_failure(record: &mut GradeRecord, error: &StageError) {
         code: error.code,
         message: error.message.clone(),
     });
-}
-
-fn task_anchor(task_file: &Path) -> Option<record::TaskSource> {
-    let file = if task_file.is_absolute() {
-        task_file.to_path_buf()
-    } else {
-        std::env::current_dir().ok()?.join(task_file)
-    };
-    let base_dir = file.parent()?.to_path_buf();
-    let digest = digest::file_digest(&file).ok()?;
-    Some(record::TaskSource {
-        file: file.to_string_lossy().into_owned(),
-        base_dir: base_dir.to_string_lossy().into_owned(),
-        digest: Some(digest),
-    })
 }
 
 enum ArtifactField {

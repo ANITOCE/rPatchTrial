@@ -105,11 +105,15 @@ pub struct ResolvedTaskPaths {
 }
 
 /// A task together with its absolute anchor and resolved paths.
+///
+/// `raw_bytes` are the exact bytes that were parsed and digested; grading
+/// writes the task snapshot from them instead of re-reading the file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedTask {
     pub task: TaskRecord,
     pub source: TaskSource,
     pub paths: ResolvedTaskPaths,
+    pub raw_bytes: Vec<u8>,
 }
 
 impl TaskRecord {
@@ -331,23 +335,16 @@ impl TaskRecord {
     /// Builds the record anchor: absolute `file`, absolute `baseDir` and the
     /// `sha256:` digest of the task file bytes.
     pub fn task_source(&self, task_file: &Path) -> Result<TaskSource> {
-        let paths = self.resolve_paths(task_file)?;
-        let digest = digest::file_digest(&paths.task_file).map_err(|error| {
-            StageError::new(
-                Stage::TaskInput,
-                ErrorCode::TaskUnreadable,
-                format!(
-                    "cannot read {}: {}",
-                    paths.task_file.display(),
-                    error.message
-                ),
-            )
-        })?;
-        Ok(TaskSource {
-            file: paths.task_file.to_string_lossy().into_owned(),
-            base_dir: paths.base_dir.to_string_lossy().into_owned(),
-            digest: Some(digest),
-        })
+        let bytes = read_task_file(task_file)?;
+        self.task_source_from_bytes(task_file, &bytes)
+    }
+
+    /// Builds the record anchor for bytes that were already read.
+    ///
+    /// Grading digests the bytes it parsed so a concurrent rewrite cannot make
+    /// `taskSource.digest` describe different content.
+    pub fn task_source_from_bytes(&self, task_file: &Path, bytes: &[u8]) -> Result<TaskSource> {
+        task_source_from_bytes(task_file, bytes)
     }
 
     /// Filesystem anchors: `problemStatement` is an existing regular file and
@@ -398,6 +395,22 @@ impl TaskRecord {
         }
         Ok(paths)
     }
+}
+
+/// Builds a record anchor from `task_file` and bytes that were already read.
+///
+/// The digest always covers `bytes`, never a second read of the file.
+pub fn task_source_from_bytes(task_file: &Path, bytes: &[u8]) -> Result<TaskSource> {
+    let task_file = absolute_path(task_file)?;
+    let base_dir = task_file
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| task_file.clone());
+    Ok(TaskSource {
+        file: task_file.to_string_lossy().into_owned(),
+        base_dir: base_dir.to_string_lossy().into_owned(),
+        digest: Some(digest::sha256_digest(bytes)),
+    })
 }
 
 fn schema_error(message: impl Into<String>) -> StageError {
@@ -507,20 +520,36 @@ pub fn parse_task(bytes: &[u8]) -> Result<TaskRecord> {
 ///
 /// Unreadable files map to `task-input` / `task-unreadable`.
 pub fn load_task(task_file: &Path) -> Result<LoadedTask> {
-    let bytes = fs::read(task_file).map_err(|error| {
+    let bytes = read_task_file(task_file)?;
+    load_task_bytes(task_file, &bytes)
+}
+
+/// Reads the task file exactly once.
+///
+/// Unreadable files map to `task-input` / `task-unreadable`.
+pub fn read_task_file(task_file: &Path) -> Result<Vec<u8>> {
+    fs::read(task_file).map_err(|error| {
         StageError::new(
             Stage::TaskInput,
             ErrorCode::TaskUnreadable,
             format!("cannot read {}: {error}", task_file.display()),
         )
-    })?;
-    let task = parse_task(&bytes)?;
+    })
+}
+
+/// Parses, validates and anchors bytes that were read from `task_file`.
+///
+/// The parsed structure, `taskSource.digest` and the returned `raw_bytes` all
+/// come from the same slice.
+pub fn load_task_bytes(task_file: &Path, bytes: &[u8]) -> Result<LoadedTask> {
+    let task = parse_task(bytes)?;
     task.validate_structure()?;
-    let source = task.task_source(task_file)?;
+    let source = task.task_source_from_bytes(task_file, bytes)?;
     let paths = task.resolve_paths(task_file)?;
     Ok(LoadedTask {
         task,
         source,
         paths,
+        raw_bytes: bytes.to_vec(),
     })
 }

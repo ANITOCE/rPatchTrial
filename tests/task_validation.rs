@@ -482,6 +482,35 @@ fn load_task_reads_parses_and_anchors() {
 }
 
 #[test]
+fn loaded_task_keeps_the_bytes_it_parsed_and_digested() {
+    let temp = TempDir::new().expect("tempdir");
+    let materials = temp.path().join("grading");
+    fs::create_dir_all(&materials).expect("materials dir");
+    fs::write(materials.join("run_checks.py"), b"print('ok')\n").expect("grading script");
+    let tests_digest = materials_digest_of(&materials);
+    let value = valid_json(&tests_digest);
+    let task_file = write_task(temp.path(), &value);
+    let bytes = fs::read(&task_file).expect("read task bytes");
+
+    let loaded = task::load_task(&task_file).expect("valid task");
+    assert_eq!(
+        loaded.raw_bytes, bytes,
+        "load_task must keep the bytes it parsed"
+    );
+    assert_eq!(
+        loaded.source.digest,
+        Some(format!("sha256:{}", sha_hex(&loaded.raw_bytes))),
+        "taskSource.digest must cover the retained bytes"
+    );
+
+    fs::write(&task_file, b"{\"taskId\":\"rewritten\"}\n").expect("rewrite task file");
+    assert_eq!(
+        loaded.raw_bytes, bytes,
+        "a later rewrite must not change the loaded bytes"
+    );
+}
+
+#[test]
 fn load_task_reports_unreadable_file() {
     let temp = TempDir::new().expect("tempdir");
     assert_eq!(

@@ -79,10 +79,10 @@ rpatchtrial grade --task <task.json> (--candidate <patch-file> | --baseline)
 行为：
 
 1. 解析并校验任务输入（含题面文件与基准仓库锚点，锚点不可用记 `task-input`/`anchor-invalid`）；失败退出 `2`，记录 `task-input`（任务未解析时 `task` 与 `checks` 为空）。
-2. 校验基准提交存在且被引用包含，在宿主克隆 `git bundle --all` 并确认可检出固定提交（不可检出记 `task-input`/`baseline-unreachable`），再校验镜像摘要与平台、评分素材摘要；均在任何容器创建前完成，失败退出 `2`，记录 `task-input` 或 `environment`。
+2. 校验基准提交存在且被引用包含，在宿主克隆 `git bundle --all` 并确认可检出固定提交（不可检出记 `task-input`/`baseline-unreachable`），再把评分素材复制到暂存目录并以该副本核对摘要，随后校验镜像摘要与平台；均在任何容器创建前完成，失败退出 `2`，记录 `task-input` 或 `environment`。
 3. 检查补丁范围；越界退出 `1`，记录 `patch-scope`（`outcome=failed`，不执行检查）。补丁应用后再按 `git status` 复核工作树实际改动（含未跟踪与被忽略的新文件），仍越界时同样记 `patch-scope`/`path-not-allowed`。
 4. 以 `--pull=never --platform linux/amd64` 启动容器（期限 10 秒），以被测身份检查 `/workspace/.ready` 与写权限（探针期限 10 秒）。
-5. 复制基准 bundle、候选补丁与 `/grading` 素材（期限 30 秒），以 root 递归移除素材写权限（`chmod -R a-w`），再以被测用户验证写入失败、且素材目录内不存在可写路径（期限 10 秒）。
+5. 从暂存副本复制基准 bundle、候选补丁与 `/grading` 素材（期限 30 秒），以 root 递归移除素材写权限（`chmod -R a-w`），再以被测用户验证写入失败、且素材目录内不存在可写路径（期限 10 秒）。任务文件、候选补丁与素材的摘要都来自这些被复制的字节。
 6. 在容器内克隆 bundle，检出固定提交并核对 `git rev-parse HEAD`；只有一致时才把实际检出 SHA 写入 `environment.baselineSha`。
 7. 应用补丁；无法应用退出 `1`，记录 `patch-apply`（`outcome=failed`，不执行检查）。
 8. 把 `grading.resultsPath` 代入 `entrypoint` 的 `{results}` 后执行评分命令，并从同一路径读取结果。评分入口必须退出 `0`；非零退出即使结果完整也退出 `2`，记录 `grading-incomplete`/`entrypoint-nonzero`，保留原始结果但不形成候选结论。
@@ -139,9 +139,9 @@ rpatchtrial regrade --record <record-dir>
 5. 候选快照与记录一致：`kind=patch` 时 `candidate.patch` 存在且大小、SHA-256 与 `candidate` 一致；`kind=baseline` 时不存在补丁文件。
 6. 三项操作者期望值逐项比较。
 
-第 1–6 项任一失败退出 `2`，记录 `regrade-input`（对应 `error.code`），不创建容器。固定输入核对（基准提交可解析且被引用包含、镜像与平台可用、素材摘要匹配）失败同样记 `regrade-input`；仅 Docker 守护进程不可用记 `environment`/`docker-unavailable`。
+第 1–6 项任一失败退出 `2`，记录 `regrade-input`（对应 `error.code`），不创建容器。固定输入核对（基准提交可解析且被引用包含、镜像与平台可用、把素材复制到暂存目录后摘要匹配）失败同样记 `regrade-input`；仅 Docker 守护进程不可用记 `environment`/`docker-unavailable`。
 
-校验通过后复用保存的任务与候选执行评分，写入新记录：`kind` 为 `regrade`，`parentRecordId` 指向原 `recordId`，并复制 `taskSource`、任务快照与候选快照。原记录保持不变，新记录本身可再次重判。原记录中的候选或 `taskSource` 元数据不符合记录 Schema 时（例如 `kind=patch` 却缺少文件名、大小或摘要），不会原样复制：重判按 `candidate-missing`/`candidate-mismatch` 等输入缺失或不匹配处理，新记录中不可用的字段记为 null。
+校验通过后复用保存的任务与候选执行评分，写入新记录：`kind` 为 `regrade`，`parentRecordId` 指向原 `recordId`，并复制 `taskSource`、任务快照与候选快照。校验过摘要与大小的 `task.json` 与候选补丁字节即新记录写入和容器复制的字节；素材同样先暂存并核对摘要。原记录保持不变，新记录本身可再次重判。原记录中的候选或 `taskSource` 元数据不符合记录 Schema 时（例如 `kind=patch` 却缺少文件名、大小或摘要），不会原样复制：重判按 `candidate-missing`/`candidate-mismatch` 等输入缺失或不匹配处理，新记录中不可用的字段记为 null。
 
 `artifacts.dir` 相对记录目录解析，`"."` 表示记录目录本身；`--record` 只接受规范路径 `<records-dir>/<recordId>`，不能直接把 `artifacts.dir` 当作路径参数。
 

@@ -8,12 +8,17 @@ mod common;
 
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use common::{
     fake_runner, fake_runner_with_container, results_all_pass, results_with_failure, TaskFixture,
     APPLICABLE_PATCH, BLANK_PATCH, NOT_APPLICABLE_PATCH, OUT_OF_SCOPE_PATCH,
 };
-use rpatchtrial::docker::{FakeExec, FakeFailure, FakeRunner, ImageInspect, PLATFORM_LINUX_AMD64};
+use rpatchtrial::digest;
+use rpatchtrial::docker::{
+    CommandFailure, ContainerId, ContainerRunner, ContainerSpec, CopyInCall, DockerEnvironment,
+    ExecOutput, FakeExec, FakeFailure, FakeRunner, ImageInspect, ProbeReport, PLATFORM_LINUX_AMD64,
+};
 use rpatchtrial::error::{ErrorCode, Stage};
 use rpatchtrial::grading::{self, GradeOutcome};
 use rpatchtrial::record::{self, CandidateKind, CheckStatus, Cleanup, Outcome};
@@ -269,6 +274,25 @@ fn applied_patch_scope_is_reverified_in_the_worktree() {
 }
 
 #[test]
+fn ignored_worktree_changes_are_rejected_too() {
+    let fixture = TaskFixture::new();
+    let patch = fixture.write_patch("applicable.patch", APPLICABLE_PATCH);
+    let runner = fake_runner(&fixture.commit, &results_all_pass()).with_exec(FakeExec::stdout(
+        "status --porcelain",
+        "!! tests/ignored.py\0",
+    ));
+
+    let outcome = grading::grade(&fixture.patch_request(&patch), &runner)
+        .expect("an ignored out-of-scope write writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (Some(Stage::PatchScope), Some(ErrorCode::PathNotAllowed), 1)
+    );
+    assert!(unexecuted(&outcome.record));
+}
+
+#[test]
 fn post_apply_scope_probe_failure_preserves_container_facts() {
     let fixture = TaskFixture::new();
     let patch = fixture.write_patch("applicable.patch", APPLICABLE_PATCH);
@@ -293,25 +317,6 @@ fn post_apply_scope_probe_failure_preserves_container_facts() {
     );
     assert!(outcome.record.cleanup.attempted);
     assert_eq!(outcome.record.cleanup.container_removed, Some(true));
-}
-
-#[test]
-fn ignored_worktree_changes_are_rejected_too() {
-    let fixture = TaskFixture::new();
-    let patch = fixture.write_patch("applicable.patch", APPLICABLE_PATCH);
-    let runner = fake_runner(&fixture.commit, &results_all_pass()).with_exec(FakeExec::stdout(
-        "status --porcelain",
-        "!! tests/ignored.py\0",
-    ));
-
-    let outcome = grading::grade(&fixture.patch_request(&patch), &runner)
-        .expect("an ignored out-of-scope write writes a record");
-    assert_written(&outcome);
-    assert_eq!(
-        stage_of(&outcome),
-        (Some(Stage::PatchScope), Some(ErrorCode::PathNotAllowed), 1)
-    );
-    assert!(unexecuted(&outcome.record));
 }
 
 #[test]
@@ -972,6 +977,242 @@ fn result_alignment_reports_contract_codes() {
             .and_then(|error| error.code),
         Some(ErrorCode::CheckOrderMismatch)
     );
+}
+
+/// Wraps [`FakeRunner`] and runs a one-shot mutation when the container starts,
+/// i.e. after the task, patch and materials were read and staged but before
+/// anything is copied into the container.
+struct MutatingRunner {
+    inner: FakeRunner,
+    mutate: std::cell::RefCell<Option<Box<dyn FnOnce()>>>,
+}
+
+impl MutatingRunner {
+    fn new(inner: FakeRunner, mutate: impl FnOnce() + 'static) -> Self {
+        Self {
+            inner,
+            mutate: std::cell::RefCell::new(Some(Box::new(mutate))),
+        }
+    }
+}
+
+impl ContainerRunner for MutatingRunner {
+    fn inspect_image(&self, reference: &str) -> std::result::Result<ImageInspect, CommandFailure> {
+        self.inner.inspect_image(reference)
+    }
+
+    fn environment(&self) -> DockerEnvironment {
+        self.inner.environment()
+    }
+
+    fn start(&self, spec: &ContainerSpec) -> std::result::Result<ContainerId, CommandFailure> {
+        if let Some(mutate) = self.mutate.borrow_mut().take() {
+            mutate();
+        }
+        self.inner.start(spec)
+    }
+
+    fn probe_workspace(
+        &self,
+        container: &ContainerId,
+    ) -> std::result::Result<ProbeReport, CommandFailure> {
+        self.inner.probe_workspace(container)
+    }
+
+    fn materials_write_denied(
+        &self,
+        container: &ContainerId,
+    ) -> std::result::Result<bool, CommandFailure> {
+        self.inner.materials_write_denied(container)
+    }
+
+    fn copy_in(
+        &self,
+        container: &ContainerId,
+        host: &Path,
+        dest: &str,
+    ) -> std::result::Result<(), CommandFailure> {
+        self.inner.copy_in(container, host, dest)
+    }
+
+    fn exec(
+        &self,
+        container: &ContainerId,
+        command: &[String],
+        timeout: Duration,
+    ) -> std::result::Result<ExecOutput, CommandFailure> {
+        self.inner.exec(container, command, timeout)
+    }
+
+    fn exec_as_root(
+        &self,
+        container: &ContainerId,
+        command: &[String],
+        timeout: Duration,
+    ) -> std::result::Result<ExecOutput, CommandFailure> {
+        self.inner.exec_as_root(container, command, timeout)
+    }
+
+    fn read_file(
+        &self,
+        container: &ContainerId,
+        path: &str,
+    ) -> std::result::Result<Vec<u8>, CommandFailure> {
+        self.inner.read_file(container, path)
+    }
+
+    fn remove(&self, container: &ContainerId) -> std::result::Result<(), CommandFailure> {
+        self.inner.remove(container)
+    }
+}
+
+/// Recomputes the documented materials digest from what the container
+/// received, independent of the staging directory that produced it.
+fn materials_digest_from_copies(copies: &[CopyInCall]) -> String {
+    let mut files: Vec<(String, &[u8])> = copies
+        .iter()
+        .filter_map(|copy| {
+            let relative = copy.dest.strip_prefix("/grading/")?;
+            if relative == "baseline.bundle" || relative == "candidate.patch" {
+                return None;
+            }
+            copy.bytes
+                .as_deref()
+                .map(|bytes| (relative.to_string(), bytes))
+        })
+        .collect();
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut input = String::new();
+    for (relative, bytes) in files {
+        input.push_str(&format!(
+            "{relative}\0{}\0{}\n",
+            bytes.len(),
+            digest::sha256_hex(bytes)
+        ));
+    }
+    digest::sha256_digest(input.as_bytes())
+}
+
+#[test]
+fn staged_inputs_are_the_bytes_that_are_verified_and_copied() {
+    let fixture = TaskFixture::new();
+    let patch = fixture.write_patch("applicable.patch", APPLICABLE_PATCH);
+    let task_bytes = fs::read(&fixture.task_file).expect("task bytes");
+    let material = fixture.materials.join("run_checks.py");
+    let material_bytes = fs::read(&material).expect("material bytes");
+    let expected_task = task::load_task(&fixture.task_file)
+        .expect("valid task")
+        .task;
+
+    // Rewrite every user path while the container is being created: the
+    // verified and copied bytes must not move with them.
+    let runner = MutatingRunner::new(fake_runner(&fixture.commit, &results_all_pass()), {
+        let task_file = fixture.task_file.clone();
+        let patch = patch.clone();
+        let material = material.clone();
+        move || {
+            fs::write(&task_file, "{\"taskId\":\"rewritten\"}\n").expect("rewrite task");
+            fs::write(&patch, "diff --git a/README b/README\n").expect("rewrite patch");
+            fs::write(&material, "print('tampered')\n").expect("rewrite material");
+        }
+    });
+
+    let outcome = grading::grade(&fixture.patch_request(&patch), &runner)
+        .expect("a concurrent rewrite must not change the graded inputs");
+    assert_written(&outcome);
+    assert_eq!(outcome.record.outcome, Outcome::Passed);
+    assert_eq!(outcome.record.validate_against_task(&expected_task), Ok(()));
+
+    let source = outcome.record.task_source.as_ref().expect("taskSource");
+    assert_eq!(
+        source.digest.as_deref(),
+        Some(digest::sha256_digest(&task_bytes).as_str()),
+        "taskSource.digest must cover the bytes that were parsed"
+    );
+    let snapshot = fs::read(outcome.record_dir.join("task.json")).expect("task snapshot");
+    assert_eq!(
+        snapshot, task_bytes,
+        "the record snapshot must be the parsed bytes, not a second read"
+    );
+
+    let candidate = outcome.record.candidate.as_ref().expect("candidate");
+    let expected_patch_digest = digest::sha256_digest(APPLICABLE_PATCH.as_bytes());
+    assert_eq!(
+        candidate.sha256.as_deref(),
+        Some(expected_patch_digest.as_str())
+    );
+
+    let copies = runner.inner.copied_inputs();
+    let patch_copy = copies
+        .iter()
+        .find(|copy| copy.dest == "/grading/candidate.patch")
+        .expect("the candidate patch must be copied");
+    assert_ne!(
+        patch_copy.host, patch,
+        "the container must copy the staged patch, not the user path"
+    );
+    assert!(!patch_copy.is_dir);
+    assert_eq!(
+        patch_copy.bytes.as_deref(),
+        Some(APPLICABLE_PATCH.as_bytes()),
+        "the copied patch must be the verified bytes"
+    );
+
+    let material_copy = copies
+        .iter()
+        .find(|copy| copy.dest == "/grading/run_checks.py")
+        .expect("the grading materials must be copied");
+    assert_ne!(
+        material_copy.host, material,
+        "the container must copy the staged materials, not the live directory"
+    );
+    assert_eq!(
+        material_copy.bytes.as_deref(),
+        Some(material_bytes.as_slice()),
+        "the copied materials must be the verified bytes"
+    );
+    assert_eq!(
+        materials_digest_from_copies(&copies),
+        outcome
+            .record
+            .task
+            .as_ref()
+            .expect("task snapshot")
+            .tests_digest,
+        "the copied materials must hash to the recorded testsDigest"
+    );
+
+    let staging = patch_copy
+        .host
+        .parent()
+        .expect("the staged patch has a parent");
+    assert!(
+        copies
+            .iter()
+            .filter(|copy| copy.dest.starts_with("/grading/"))
+            .all(|copy| copy.host.starts_with(staging)),
+        "every copied input must come from the same staging directory"
+    );
+}
+
+#[test]
+fn unstageable_materials_are_task_input_materials_missing() {
+    let fixture = TaskFixture::new();
+    fs::remove_dir_all(&fixture.materials).expect("remove materials");
+    let runner = fake_runner(&fixture.commit, "");
+
+    let outcome = grading::grade(&fixture.baseline_request(), &runner)
+        .expect("a missing materials directory writes a record");
+    assert_written(&outcome);
+    assert_eq!(
+        stage_of(&outcome),
+        (Some(Stage::TaskInput), Some(ErrorCode::MaterialsMissing), 2)
+    );
+    assert!(unexecuted(&outcome.record));
+    assert_eq!(outcome.record.cleanup, Cleanup::not_attempted());
+    assert_eq!(outcome.record.environment.container_id, None);
+    assert_eq!(outcome.record.environment.image_id, None);
+    assert!(runner.copied_inputs().is_empty());
 }
 
 #[test]
