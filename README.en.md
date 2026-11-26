@@ -32,7 +32,7 @@ The unmodified baseline exits `1`; the reference patch exits `0`. Each run write
 - [Usage](docs/usage.en.md): arguments, exit codes, error codes and record fields for `grade`, `regrade` and `task validate` ([中文](docs/usage.md)).
 - [Task description](tasks/shipping-threshold/README.en.md): problem, fixed inputs, the three checks, reference/wrong patches and reproduction commands ([中文](tasks/shipping-threshold/README.md)).
 - [Problem statement](tasks/shipping-threshold/problem.md).
-- [Failure fixtures](tasks/shipping-threshold/fixtures/README.md): target stages, error codes and valid preconditions.
+- [Failure fixtures](tasks/shipping-threshold/fixtures/README.en.md): target stages, error codes and valid preconditions.
 - [Desensitized grade-record sample](examples/grade-record.sample.json).
 
 ## Repository layout
