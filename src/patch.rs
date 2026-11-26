@@ -2,9 +2,48 @@
 
 use std::collections::HashSet;
 use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{ErrorCode, Result, Stage, StageError};
+
+/// Empty directory used as git's working directory for path queries.
+///
+/// It is created outside the repository under the system temp directory and
+/// removed on drop, so a query cannot inherit a repository prefix even when
+/// the CLI runs inside a work tree.
+struct IsolationDir {
+    path: PathBuf,
+}
+
+impl IsolationDir {
+    fn create() -> Option<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let unique = format!(
+            "rpatchtrial-paths-{}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        );
+        let path = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&path).ok()?;
+        Some(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for IsolationDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
 
 /// Returns `true` when `bytes` is empty or contains only ASCII/Unicode
 /// whitespace. Such a candidate is graded exactly like `--baseline`.
@@ -50,13 +89,26 @@ pub fn parse_patch_paths(bytes: &[u8]) -> Result<Vec<String>> {
 
 /// Asks git for the paths a patch touches.
 ///
+/// Git resolves a patch relative to its working directory and strips the
+/// caller's repository prefix, so the query always runs in an empty directory
+/// outside any repository. Without that isolation the same patch would report
+/// different paths — and therefore a different stage — depending on where the
+/// CLI was started.
+///
 /// Returns `None` when git is unavailable or rejects the patch so the caller
 /// falls back to the textual parser.
 fn git_apply_paths(bytes: &[u8]) -> Option<Vec<String>> {
     if bytes.is_empty() {
         return Some(Vec::new());
     }
+    let isolation = IsolationDir::create()?;
+    git_apply_paths_in(isolation.path(), bytes)
+}
+
+fn git_apply_paths_in(cwd: &Path, bytes: &[u8]) -> Option<Vec<String>> {
     let mut child = Command::new("git")
+        .current_dir(cwd)
+        .env("GIT_CEILING_DIRECTORIES", cwd)
         .args(["apply", "--numstat", "-z", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -388,4 +440,96 @@ fn decode_quoted(token: &str) -> String {
     }
     String::from_utf8(out)
         .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+    use std::sync::Mutex;
+
+    const QUOTED_PATCH: &str = "diff --git \"a/\\346\\226\\207 \\346\\241\\243.txt\" \"b/\\346\\226\\207 \\346\\241\\243.txt\"\n\
+new file mode 100644\n\
+--- /dev/null\n\
++++ \"b/\\346\\226\\207 \\346\\241\\243.txt\"\n\
+@@ -0,0 +1 @@\n\
++x\n";
+
+    fn git(dir: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .current_dir(dir)
+            .args(["-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"])
+            .args(["-c", "init.defaultBranch=main"])
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "rpatchtrial")
+            .env("GIT_AUTHOR_EMAIL", "rpatchtrial@example.com")
+            .env("GIT_COMMITTER_NAME", "rpatchtrial")
+            .env("GIT_COMMITTER_EMAIL", "rpatchtrial@example.com")
+            .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z")
+            .output()
+            .expect("spawn git");
+        assert!(output.status.success(), "git {args:?} failed");
+    }
+
+    fn temp_repo() -> PathBuf {
+        let temp = std::env::temp_dir().join(format!(
+            "rpatchtrial-cwd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_nanos())
+                .unwrap_or_default()
+        ));
+        std::fs::create_dir_all(temp.join("src")).expect("temp repo");
+        git(&temp, &["init", "-q"]);
+        std::fs::write(temp.join("src/shipping.py"), "x = 1\n").expect("write");
+        git(&temp, &["add", "--all"]);
+        git(&temp, &["commit", "-q", "-m", "baseline"]);
+        temp
+    }
+
+    /// Restores the process working directory when the test ends or panics.
+    struct CwdGuard(PathBuf);
+
+    impl CwdGuard {
+        fn enter(dir: &Path) -> Self {
+            let original = std::env::current_dir().expect("current dir");
+            std::env::set_current_dir(dir).expect("enter dir");
+            Self(original)
+        }
+    }
+
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    /// The process working directory is global, so only this test changes it.
+    static CWD_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn path_queries_do_not_depend_on_the_calling_directory() {
+        let _lock = CWD_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let repo = temp_repo();
+        let expected = Some(vec!["文 档.txt".to_string()]);
+
+        let from_root = {
+            let _guard = CwdGuard::enter(&repo);
+            parse_patch_paths(QUOTED_PATCH.as_bytes()).ok()
+        };
+        let from_subdir = {
+            let _guard = CwdGuard::enter(&repo.join("src"));
+            parse_patch_paths(QUOTED_PATCH.as_bytes()).ok()
+        };
+
+        assert_eq!(from_root, expected, "repository root");
+        assert_eq!(
+            from_subdir, expected,
+            "a subdirectory of a repository must not change the path set"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
 }

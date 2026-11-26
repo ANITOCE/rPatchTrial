@@ -70,14 +70,36 @@ $env:GIT_CONFIG_NOSYSTEM = '1'
 $env:GIT_TERMINAL_PROMPT = '0'
 
 if (Test-Path -LiteralPath $Destination) {
+    # Read the existing HEAD through git so work-tree roots and bare
+    # repositories are both covered. A plain directory that merely sits inside
+    # another repository is not a baseline here and is simply replaced.
     $existingHead = ''
-    if (Test-Path -LiteralPath (Join-Path $Destination '.git') -PathType Container) {
-        try {
-            $existingHead = (& git -C $Destination rev-parse HEAD 2>$null | Out-String).Trim()
+    $previousErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $isBare = (& git -c safe.bareRepository=all -C $Destination rev-parse --is-bare-repository 2>$null | Out-String).Trim()
+        $isRepositoryRoot = $false
+        if ($LASTEXITCODE -eq 0 -and $isBare -eq 'true') {
+            $isRepositoryRoot = $true
         }
-        catch {
-            $existingHead = ''
+        elseif ($LASTEXITCODE -eq 0) {
+            $top = (& git -c safe.bareRepository=all -C $Destination rev-parse --show-toplevel 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and $top) {
+                $isRepositoryRoot = ((Resolve-Path -LiteralPath $top).Path -eq (Resolve-Path -LiteralPath $Destination).Path)
+            }
         }
+        if ($isRepositoryRoot) {
+            $headOutput = & git -c safe.bareRepository=all -C $Destination rev-parse HEAD 2>$null
+            if ($LASTEXITCODE -eq 0) {
+                $existingHead = ($headOutput | Out-String).Trim()
+            }
+        }
+    }
+    catch {
+        $existingHead = ''
+    }
+    finally {
+        $ErrorActionPreference = $previousErrorAction
     }
     $recorded = ''
     if (Test-Path -LiteralPath $taskFile -PathType Leaf) {

@@ -1139,3 +1139,32 @@ fn regrade_timeout_override_is_recorded() {
     assert_eq!(outcome.exit_code, 0);
     assert_eq!(outcome.record.config.timeout_seconds, Some(42));
 }
+
+#[test]
+fn imported_parent_ids_are_carried_into_a_successful_regrade() {
+    // The approved Schema only requires `recordId`/`parentRecordId` to be
+    // non-empty, so a Schema-valid record whose id is not the generated
+    // timestamp form must still keep its parent on a successful regrade.
+    let fixture = TaskFixture::new();
+    let graded = grade_patch(&fixture);
+    let source = copy_record(&fixture, &graded.record_dir, "imported-source");
+    let copy = fixture.root.join("copies").join("imported").join("imported-grade");
+    copy_tree(&source, &copy);
+    let mut value = record_json(&copy);
+    value["recordId"] = json!("imported-grade");
+    write_record_json(&copy, &value);
+
+    let outcome = regrade(&fixture, &copy);
+    assert_written(&outcome);
+    assert_eq!(outcome.exit_code, 0);
+    assert_eq!(outcome.record.outcome, Outcome::Passed);
+    assert_eq!(
+        outcome.record.parent_record_id.as_deref(),
+        Some("imported-grade"),
+        "a non-empty imported id must be recorded as the parent"
+    );
+    assert_eq!(outcome.record.validate(), Ok(()));
+    let stored = record_json(&outcome.record_dir);
+    assert_eq!(stored["parentRecordId"], json!("imported-grade"));
+    assert_eq!(stored["kind"], json!("regrade"));
+}

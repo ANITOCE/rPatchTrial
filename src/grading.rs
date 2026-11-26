@@ -149,11 +149,13 @@ fn regrade_error(code: ErrorCode, message: impl Into<String>) -> StageError {
 
 /// Keeps a parent record id only when the record Schema accepts it.
 ///
-/// `parentRecordId` must be a non-empty record id; a corrupt original record
-/// therefore yields `None` instead of writing `""`, and the regrade record is
-/// only allowed to omit it while it is a `regrade-input` record.
+/// `parentRecordId` only has to be a non-empty string, exactly like the
+/// original `recordId`, so any parent whose identity already passed the
+/// record-id/leaf check is carried over verbatim. An empty original id yields
+/// `None` instead of writing `""`; a regrade may only omit the parent while it
+/// is a `regrade-input` record.
 fn sanitize_parent_record_id(record_id: &str) -> Option<String> {
-    ids::parse_record_id(record_id).map(|_| record_id.to_string())
+    (!record_id.is_empty()).then(|| record_id.to_string())
 }
 
 fn record_id_component(task: Option<&TaskSnapshot>) -> &str {
