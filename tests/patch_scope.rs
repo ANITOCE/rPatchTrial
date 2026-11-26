@@ -17,6 +17,16 @@ const TRADITIONAL_MULTI_FILE: &str = "--- a/src/shipping.py\n+++ b/src/shipping.
 /// Hunk content lines that start with `---` / `+++` are content, not headers.
 const TRADITIONAL_DASH_CONTENT: &str = "--- a/src/shipping.py\n+++ b/src/shipping.py\n@@ -1,3 +1,3 @@\n def shipping_fee_cents(total):\n--- removed marking\n++++ added marking\n     return 800\n";
 
+/// A legal path containing spaces. Git does not quote spaces, so the
+/// `diff --git` header carries both paths unescaped.
+const SPACED_PATH: &str = "diff --git a/dir with space/file.txt b/dir with space/file.txt\nindex 5555555..6666666 100644\n--- a/dir with space/file.txt\n+++ b/dir with space/file.txt\n@@ -1 +1 @@\n-old\n+new\n";
+
+/// A rename whose old and new names contain spaces.
+const SPACED_RENAME: &str = "diff --git a/dir with space/old.txt b/dir with space/new.txt\nsimilarity index 100%\nrename from dir with space/old.txt\nrename to dir with space/new.txt\n";
+
+/// An out-of-scope path containing spaces.
+const SPACED_OUT_OF_SCOPE: &str = "diff --git a/tests/data with space/x.txt b/tests/data with space/x.txt\n--- a/tests/data with space/x.txt\n+++ b/tests/data with space/x.txt\n@@ -1 +1 @@\n-a\n+b\n";
+
 fn paths(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_string()).collect()
 }
@@ -91,6 +101,55 @@ fn check_patch_scope_rejects_traditional_multi_file_patch() {
     );
     assert_eq!(
         patch::check_patch_scope(TRADITIONAL_MULTI_FILE.as_bytes(), &paths(&["src", "tests"])),
+        Ok(())
+    );
+}
+
+#[test]
+fn parses_spaced_paths_from_diff_git_headers() {
+    assert_eq!(
+        patch::parse_patch_paths(SPACED_PATH.as_bytes()).ok(),
+        Some(paths(&["dir with space/file.txt"])),
+        "one spaced path must yield exactly one parsed path"
+    );
+    assert_eq!(
+        patch::check_patch_scope(SPACED_PATH.as_bytes(), &paths(&["dir with space"])),
+        Ok(()),
+        "a spaced path inside allowedPaths must be accepted"
+    );
+    assert_eq!(
+        patch::check_patch_scope(SPACED_PATH.as_bytes(), &paths(&["dir with space/file.txt"])),
+        Ok(())
+    );
+}
+
+#[test]
+fn parses_spaced_rename_paths() {
+    assert_eq!(
+        patch::parse_patch_paths(SPACED_RENAME.as_bytes()).ok(),
+        Some(paths(&["dir with space/old.txt", "dir with space/new.txt"])),
+        "a spaced rename must yield both names and nothing else"
+    );
+    assert_eq!(
+        patch::check_patch_scope(SPACED_RENAME.as_bytes(), &paths(&["dir with space"])),
+        Ok(())
+    );
+}
+
+#[test]
+fn rejects_out_of_scope_spaced_paths() {
+    let error = patch::check_patch_scope(SPACED_OUT_OF_SCOPE.as_bytes(), &paths(&["src"])).err();
+    assert_eq!(
+        error.as_ref().map(|error| (error.stage, error.code)),
+        Some((Stage::PatchScope, Some(ErrorCode::PathNotAllowed)))
+    );
+    assert_eq!(
+        error.map(|error| error.message.contains("tests/data with space/x.txt")),
+        Some(true),
+        "the whole spaced path must be named"
+    );
+    assert_eq!(
+        patch::check_patch_scope(SPACED_OUT_OF_SCOPE.as_bytes(), &paths(&["tests"])),
         Ok(())
     );
 }

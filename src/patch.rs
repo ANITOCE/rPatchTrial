@@ -138,8 +138,54 @@ fn range_count(range: &str) -> Option<usize> {
     }
 }
 
-/// Splits the two paths of a `diff --git` line, honouring double quotes.
+/// Splits the two paths of a `diff --git` line.
+///
+/// Git does not quote spaces, so the split point is the boundary between the
+/// `a/` and the `b/` half rather than the first whitespace. A boundary whose
+/// halves name the same path wins (an ordinary modification); otherwise the
+/// boundary whose halves share the longest prefix wins (a rename or copy).
+/// Quoted tokens and lines without a usable pair fall back to the quote-aware
+/// whitespace split.
 fn diff_paths(rest: &str) -> Vec<String> {
+    split_diff_path_pair(rest).unwrap_or_else(|| split_quoted_tokens(rest))
+}
+
+/// Finds the `a/<path>` / `b/<path>` split point in `rest`.
+fn split_diff_path_pair(rest: &str) -> Option<Vec<String>> {
+    let rest = rest.trim();
+    let mut best: Option<(usize, &str, &str)> = None;
+    for (index, character) in rest.char_indices() {
+        if character != ' ' && character != '\t' {
+            continue;
+        }
+        let (left, right) = (rest[..index].trim_end(), rest[index + 1..].trim_start());
+        let (Some(left_path), Some(right_path)) = (
+            strip_diff_prefix(left, "a/"),
+            strip_diff_prefix(right, "b/"),
+        ) else {
+            continue;
+        };
+        if left_path == right_path {
+            return Some(vec![left.to_string(), right.to_string()]);
+        }
+        let common = left_path
+            .chars()
+            .zip(right_path.chars())
+            .take_while(|(left, right)| left == right)
+            .count();
+        if best.is_none_or(|(best_common, _, _)| common > best_common) {
+            best = Some((common, left, right));
+        }
+    }
+    best.map(|(_, left, right)| vec![left.to_string(), right.to_string()])
+}
+
+fn strip_diff_prefix<'a>(token: &'a str, prefix: &str) -> Option<&'a str> {
+    token.trim_matches('"').strip_prefix(prefix)
+}
+
+/// Splits on whitespace outside double quotes.
+fn split_quoted_tokens(rest: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut quoted = false;
