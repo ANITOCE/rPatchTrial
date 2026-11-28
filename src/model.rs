@@ -253,11 +253,12 @@ pub fn parse_chat_response(bytes: &[u8]) -> std::result::Result<ModelResponse, M
         .and_then(Value::as_array)
         .and_then(|choices| choices.first())
         .and_then(|choice| choice.get("message"))
+        .filter(|message| message.is_object())
         .ok_or_else(|| ModelFailure {
             kind: FailureKind::Http,
             http_status: None,
             code: ErrorCode::ModelResponse,
-            message: "response has no choices[0].message".to_string(),
+            message: "response has no choices[0].message object".to_string(),
         })?;
     let content = message
         .get("content")
@@ -272,10 +273,6 @@ pub fn parse_chat_response(bytes: &[u8]) -> std::result::Result<ModelResponse, M
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let arguments = function
-                .get("arguments")
-                .and_then(Value::as_str)
-                .unwrap_or("{}");
             if id.is_empty() || name.is_empty() {
                 return Err(ModelFailure {
                     kind: FailureKind::Http,
@@ -284,6 +281,16 @@ pub fn parse_chat_response(bytes: &[u8]) -> std::result::Result<ModelResponse, M
                     message: "tool call is missing id or function.name".to_string(),
                 });
             }
+            // A stand-in for "no arguments" would turn a malformed call into a
+            // valid no-argument tool call, so a non-string is a protocol error.
+            let Some(arguments) = function.get("arguments").and_then(Value::as_str) else {
+                return Err(ModelFailure {
+                    kind: FailureKind::Http,
+                    http_status: None,
+                    code: ErrorCode::ModelResponse,
+                    message: format!("tool call {id} has no string function.arguments"),
+                });
+            };
             tool_calls.push(ToolCall {
                 id: id.to_string(),
                 name: name.to_string(),
@@ -465,14 +472,14 @@ impl ScriptedModel {
         let script: ModelScript = serde_json::from_slice(bytes).map_err(|error| {
             crate::error::StageError::new(
                 crate::error::Stage::AgentInput,
-                ErrorCode::ModelResponse,
+                ErrorCode::RunConfigParse,
                 format!("model script is not valid: {error}"),
             )
         })?;
         if script.schema_version != 1 {
             return Err(crate::error::StageError::new(
                 crate::error::Stage::AgentInput,
-                ErrorCode::ModelResponse,
+                ErrorCode::RunConfigParse,
                 format!(
                     "model script schemaVersion must be 1, found {}",
                     script.schema_version
@@ -486,7 +493,7 @@ impl ScriptedModel {
         let bytes = std::fs::read(path).map_err(|error| {
             crate::error::StageError::new(
                 crate::error::Stage::AgentInput,
-                ErrorCode::ModelResponse,
+                ErrorCode::RunConfigParse,
                 format!("cannot read {}: {error}", path.display()),
             )
         })?;
@@ -504,7 +511,7 @@ fn match_failure(message: impl Into<String>) -> ModelFailure {
 }
 
 impl ModelClient for ScriptedModel {
-    fn send(&mut self, request: &ModelRequest, _timeout: Duration) -> Attempt {
+    fn send(&mut self, request: &ModelRequest, timeout: Duration) -> Attempt {
         let Some(step) = self.script.steps.get(self.next) else {
             return Attempt::Err(match_failure("step-exhausted"));
         };
@@ -528,7 +535,20 @@ impl ModelClient for ScriptedModel {
             }
         }
         if let Some(delay) = step.respond.delay_ms {
-            std::thread::sleep(Duration::from_millis(delay));
+            let delay = Duration::from_millis(delay);
+            if delay > timeout {
+                // Behave like the real client: an attempt that cannot finish
+                // inside the caller's deadline is a retryable timeout.
+                return Attempt::Err(ModelFailure {
+                    kind: FailureKind::Timeout,
+                    http_status: None,
+                    code: ErrorCode::ModelUnavailable,
+                    message: format!(
+                        "scripted response needs {delay:?}, which exceeds the {timeout:?} deadline"
+                    ),
+                });
+            }
+            std::thread::sleep(delay);
         }
         if let Some(error) = &step.respond.error {
             return Attempt::Err(match error.kind.as_str() {

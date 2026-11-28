@@ -203,10 +203,39 @@ fn malformed_response_is_model_response() {
         b"not json".as_slice(),
         b"{}".as_slice(),
         br#"{"choices":[]}"#,
+        br#"{"choices":[{"message":null}]}"#,
+        br#"{"choices":[{"message":{"tool_calls":[{"id":"a","function":{"name":"run_tests","arguments":17}}]}}]}"#,
+        br#"{"choices":[{"message":{"tool_calls":[{"id":"a","function":{"name":"run_tests"}}]}}]}"#,
     ] {
         let failure = parse_chat_response(body).expect_err("invalid response");
-        assert_eq!(failure.code, ErrorCode::ModelResponse);
+        assert_eq!(failure.code, ErrorCode::ModelResponse, "{body:?}");
     }
+}
+
+#[test]
+fn a_scripted_delay_past_the_timeout_is_a_timeout() {
+    let mut model = scripted(json!([
+        {"respond": {"delayMs": 500, "content": "late"}}
+    ]));
+    let started = std::time::Instant::now();
+    let attempt = send(
+        &mut model,
+        json!({"messages": []}),
+        Duration::from_millis(50),
+    );
+    let elapsed = started.elapsed();
+    match attempt {
+        Attempt::Err(failure) => {
+            assert_eq!(failure.kind, FailureKind::Timeout);
+            assert_eq!(failure.code, ErrorCode::ModelUnavailable);
+            assert!(failure.retryable());
+        }
+        Attempt::Ok(_) => panic!("a delay past the timeout must not succeed"),
+    }
+    assert!(
+        elapsed < Duration::from_millis(400),
+        "the stand-in must not wait for the full delay: {elapsed:?}"
+    );
 }
 
 #[test]
@@ -449,7 +478,7 @@ fn scripted_error_kinds_map_to_stable_codes() {
 fn scripted_model_rejects_a_bad_schema_version() {
     let error = ScriptedModel::from_bytes(br#"{"schemaVersion":2,"steps":[]}"#)
         .expect_err("schema version 2 is rejected");
-    assert_eq!(error.code, Some(ErrorCode::ModelResponse));
+    assert_eq!(error.code, Some(ErrorCode::RunConfigParse));
 }
 
 #[test]
