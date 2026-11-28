@@ -319,6 +319,17 @@ fn sentinel_never_persisted() {
         .find(|message| message["role"] == json!("tool"))
         .expect("tool message");
     assert_eq!(tool_message["content"], json!(record.tools[0].output));
+    // The tool result the model actually receives is the structured envelope,
+    // so status travels with the output text.
+    let content: Value = serde_json::from_str(
+        tool_message["content"]
+            .as_str()
+            .expect("the tool message content is a JSON string"),
+    )
+    .expect("the tool result is JSON");
+    assert_eq!(content["ok"], json!(record.tools[0].ok));
+    assert_eq!(content["errorCode"], Value::Null);
+    assert!(content.get("truncated").is_some());
     assert_eq!(record.requests[1].feedback[0].tool_seq, record.tools[0].seq);
     let mut hits =
         output.stdout.matches(sentinel).count() + output.stderr.matches(sentinel).count();

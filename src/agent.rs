@@ -4,7 +4,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
-use crate::agent_tools::{Interrupted, ToolError, ToolExecutor};
+use crate::agent_tools::{Interrupted, ToolError, ToolExecutor, ToolOutcome};
 use crate::digest;
 use crate::error::{ErrorCode, Stage};
 use crate::ids;
@@ -135,7 +135,8 @@ pub fn run_agent(
                         let tool_started = Instant::now();
                         let outcome = executor.execute(&call, limits.deadline);
                         let seq = tools.len() as u64 + 1;
-                        let output_sha256 = digest::sha256_digest(outcome.output.as_bytes());
+                        let result_text = tool_result_text(&outcome);
+                        let output_sha256 = digest::sha256_digest(result_text.as_bytes());
                         let record = ToolRecord {
                             seq,
                             turn,
@@ -146,7 +147,7 @@ pub fn run_agent(
                             ok: outcome.ok,
                             commit_sha: outcome.commit_sha.clone(),
                             error_code: outcome.error_code.map(map_tool_error),
-                            output: outcome.output.clone(),
+                            output: result_text.clone(),
                             output_sha256,
                             output_truncated: outcome.truncated,
                             interrupted: outcome.interrupted.map(map_interrupt),
@@ -155,7 +156,7 @@ pub fn run_agent(
                         };
                         tools.push(record);
                         warnings.extend(outcome.warnings.iter().cloned());
-                        messages.push(tool_message(&call.id, &outcome.output));
+                        messages.push(tool_message(&call.id, &result_text));
                         if let Some(fatal) = outcome.fatal {
                             error = Some(RunError {
                                 stage: fatal.stage,
@@ -330,6 +331,25 @@ pub fn assistant_message(response: &ModelResponse) -> Value {
 /// Builds the tool message returned to the model.
 pub fn tool_message(call_id: &str, output: &str) -> Value {
     json!({"role": "tool", "tool_call_id": call_id, "content": output})
+}
+
+/// Renders one tool result as the JSON text the model receives.
+///
+/// Contract (`model-tools.md` §3) makes the tool result a JSON object, so a
+/// silent failure (`ok=false` with no output) can never look like a silent
+/// success. `tools[].output` stores this same text, which keeps the canonical
+/// feedback digest able to rebuild the exact message that was sent.
+pub fn tool_result_text(outcome: &ToolOutcome) -> String {
+    let mut result = json!({
+        "ok": outcome.ok,
+        "output": outcome.output,
+        "truncated": outcome.truncated,
+        "errorCode": outcome.error_code.map(|code| code.as_str()),
+    });
+    if let Some(exit_code) = outcome.exit_code {
+        result["exitCode"] = json!(exit_code);
+    }
+    serde_json::to_string(&result).unwrap_or_default()
 }
 
 fn map_tool_error(code: ToolError) -> ToolErrorCode {

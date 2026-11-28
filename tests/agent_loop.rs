@@ -235,7 +235,73 @@ fn retries_reuse_the_same_body_and_feedback_within_a_turn() {
         .iter()
         .find(|message| message["role"] == json!("tool"))
         .expect("tool message");
-    assert_eq!(tool_message["content"], json!("read ok"));
+    let content: Value = serde_json::from_str(
+        tool_message["content"]
+            .as_str()
+            .expect("the tool result is a JSON string"),
+    )
+    .expect("tool result");
+    assert_eq!(content["ok"], json!(true));
+    assert_eq!(content["output"], json!("read ok"));
+}
+
+#[test]
+fn tool_results_carry_their_status_into_the_request_body() {
+    let bodies = Rc::new(RefCell::new(Vec::new()));
+    let mut client = RecordingClient {
+        inner: scripted(json!([
+            {"respond": {"toolCalls": [{"name": "run_tests", "arguments": {}}]}},
+            {"respond": {"toolCalls": [{"name": "read_file", "arguments": {"path": "missing.py"}}]}},
+            {"respond": {"content": "done"}}
+        ])),
+        bodies: bodies.clone(),
+    };
+    let mut silent = ToolOutcome::success(json!({}), "");
+    silent.exit_code = Some(1);
+    let mut missing = ToolOutcome::success(json!({"path": "missing.py"}), "");
+    missing.ok = false;
+    missing.error_code = Some(ToolError::NotFound);
+    let mut tools = FakeTools::new(vec![silent, missing]);
+    let outcome = run_agent(
+        &mut client,
+        &mut tools,
+        &config(10, 2),
+        messages(),
+        limits(10, 2),
+    );
+    assert_eq!(outcome.tools.len(), 2);
+    let recorded = bodies.borrow();
+    let tool_messages = |index: usize| -> Vec<Value> {
+        let body: Value = serde_json::from_slice(&recorded[index]).expect("body");
+        body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .filter(|message| message["role"] == json!("tool"))
+            .cloned()
+            .collect()
+    };
+    // Both tools fail without printing anything; only the status tells them
+    // apart, so the status must be inside the text the model receives.
+    let second = tool_messages(2);
+    assert_eq!(second.len(), 2);
+    let tests: Value = serde_json::from_str(second[0]["content"].as_str().expect("JSON text"))
+        .expect("run_tests result");
+    assert_eq!(tests["ok"], json!(true));
+    assert_eq!(tests["exitCode"], json!(1));
+    assert_eq!(tests["errorCode"], Value::Null);
+    let read: Value = serde_json::from_str(second[1]["content"].as_str().expect("JSON text"))
+        .expect("read_file result");
+    assert_eq!(read["ok"], json!(false));
+    assert_eq!(read["errorCode"], json!("not-found"));
+    assert_ne!(
+        second[0]["content"], second[1]["content"],
+        "silent success and silent failure must not share a body"
+    );
+    for (tool, message) in outcome.tools.iter().zip([&second[0], &second[1]]) {
+        assert_eq!(message["content"], json!(tool.output));
+        assert_eq!(sha256_digest(tool.output.as_bytes()), tool.output_sha256);
+    }
 }
 
 #[test]
