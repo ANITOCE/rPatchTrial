@@ -622,7 +622,14 @@ fn parse_markers(stdout: &str) -> Option<MarkerState> {
     let mut pgid = None;
     for line in stdout.lines() {
         if let Some(value) = line.strip_prefix("rc:") {
-            rc = Some(marker_value(value)?);
+            // `.rc` holds a wait status, so anything but digits is unreadable.
+            rc = Some(match marker_value(value)? {
+                MarkerValue::Absent => MarkerValue::Absent,
+                MarkerValue::Present(text) if text.bytes().all(|byte| byte.is_ascii_digit()) => {
+                    MarkerValue::Present(text)
+                }
+                MarkerValue::Present(_) => return None,
+            });
         } else if let Some(value) = line.strip_prefix("done:") {
             done = Some(marker_value(value)?);
         } else if let Some(value) = line.strip_prefix("timeout:") {
@@ -911,8 +918,10 @@ impl ContainerToolExecutor<'_> {
                 .runner
                 .exec(&self.container, &markers_command, CLEANUP_TIMEOUT)
             {
-                Ok(exec) => parse_markers(&exec.stdout),
-                Err(_) => None,
+                // A collection command that reports failure did not deliver a
+                // usable arbitration, even if it printed complete-looking lines.
+                Ok(exec) if exec.status == 0 => parse_markers(&exec.stdout),
+                Ok(_) | Err(_) => None,
             }
         } else {
             None

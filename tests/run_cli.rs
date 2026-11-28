@@ -101,7 +101,9 @@ fn missing_credential_exits_64_without_creating_a_record() {
             "--records-dir",
             records.to_str().unwrap(),
         ],
-        &FakeRunner::ready(),
+        // A matching image so the run reaches the credential step (CLI §2
+        // order: image preflight is step 5, the credential is step 6).
+        &runner(),
     );
     assert_eq!(output.exit_code, 64, "{}", output.stderr);
     assert_eq!(fs::read_dir(&records).unwrap().count(), 0);
@@ -217,6 +219,53 @@ fn a_script_with_an_empty_tool_name_is_a_usage_error() {
     assert_eq!(output.exit_code, 64, "{}", output.stderr);
     assert!(!records.exists(), "no record directory may be created");
     assert!(runner.exec_commands().is_empty(), "no container work");
+}
+
+#[test]
+fn an_image_preflight_failure_is_recorded_before_a_missing_credential() {
+    // CLI §2 step 5 validates the image with the task, so a mismatched digest
+    // must produce its record even when the credential is also missing.
+    let temp = TempDir::new().unwrap();
+    let mut value: Value =
+        serde_json::from_slice(&fs::read(path("tasks/shipping-threshold/task.json")).unwrap())
+            .unwrap();
+    value["problemStatement"] =
+        json!(path("tasks/shipping-threshold/problem.md").to_string_lossy());
+    value["baseline"]["repository"] =
+        json!(path("target/sample-repos/shipping-threshold").to_string_lossy());
+    value["grading"]["materialsDir"] =
+        json!(path("tasks/shipping-threshold/grading").to_string_lossy());
+    value["image"]["digest"] = json!(format!("sha256:{}", "1".repeat(64)));
+    let task = temp.path().join("task.json");
+    fs::write(&task, serde_json::to_vec(&value).unwrap()).unwrap();
+    let records = temp.path().join("runs");
+    let config = write_config(&temp, "https://api.deepseek.com", "RPT_UNSET_KEY_XYZ");
+    std::env::remove_var("RPT_UNSET_KEY_XYZ");
+    let runner = runner();
+    let output = cli(
+        &[
+            "run",
+            "--task",
+            task.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--records-dir",
+            records.to_str().unwrap(),
+        ],
+        &runner,
+    );
+    assert_eq!(output.exit_code, 2, "{}", output.stderr);
+    let run_dir = fs::read_dir(&records)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| entry.path().join("run.json").is_file())
+        .expect("the image failure must be recorded");
+    let record: Value =
+        serde_json::from_slice(&fs::read(run_dir.path().join("run.json")).unwrap()).unwrap();
+    assert_eq!(record["endReason"], "input-failure");
+    assert_eq!(record["error"]["stage"], "environment");
+    assert_eq!(record["error"]["code"], "image-unavailable");
+    assert!(runner.exec_commands().is_empty(), "no container may start");
 }
 
 #[test]

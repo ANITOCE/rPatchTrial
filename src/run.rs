@@ -195,6 +195,22 @@ pub fn run(request: &RunRequest, runner: &dyn ContainerRunner) -> Result<RunOutc
             );
         }
     };
+    // The image digest and platform are validated with the task (CLI §2 step
+    // 5), so a broken image is recorded even when the credential is missing.
+    let image = match preflight_image(runner, &loaded.task) {
+        Ok(image) => image,
+        Err(error) => {
+            return fail_before_container(
+                request,
+                &run_dir,
+                record,
+                error,
+                EndReason::InputFailure,
+                started_at,
+                started,
+            )
+        }
+    };
     let mut client: Box<dyn ModelClient> = match &request.model_script {
         Some(script) => Box::new(ScriptedModel::from_path(script)?),
         None => {
@@ -217,20 +233,7 @@ pub fn run(request: &RunRequest, runner: &dyn ContainerRunner) -> Result<RunOutc
             Box::new(DeepSeekClient::new(&config.model.base_url, key))
         }
     };
-    let image = match preflight_image(runner, &loaded.task) {
-        Ok(image) => image,
-        Err(error) => {
-            return fail_before_container(
-                request,
-                &run_dir,
-                record,
-                error,
-                EndReason::InputFailure,
-                started_at,
-                started,
-            )
-        }
-    };
+
     let docker_environment = runner.environment();
     record.environment.docker_context = docker_environment.context.clone();
     record.environment.docker_server_version = docker_environment.server_version.clone();

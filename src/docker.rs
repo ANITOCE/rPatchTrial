@@ -723,6 +723,20 @@ impl FakeExec {
         }
     }
 
+    /// Exit with `status` while still writing `stdout`, consumed after the
+    /// first match. Used to model a command that fails after printing.
+    pub fn failing_stdout_once(
+        contains: impl Into<String>,
+        stdout: impl Into<String>,
+        status: i32,
+    ) -> Self {
+        Self {
+            status,
+            ..Self::stdout(contains, stdout)
+        }
+        .once()
+    }
+
     /// Command exceeded its deadline and was killed.
     pub fn timed_out(contains: impl Into<String>) -> Self {
         Self {

@@ -824,13 +824,52 @@ fn run_tests_with(markers: &str, probe: &str) -> rpatchtrial::agent_tools::ToolO
 }
 
 fn run_tests_with_probe(markers: &str, probe: FakeExec) -> rpatchtrial::agent_tools::ToolOutcome {
+    run_tests_with_markers(FakeExec::stdout_once("rc:", markers), probe)
+}
+
+fn run_tests_with_markers(
+    markers: FakeExec,
+    probe: FakeExec,
+) -> rpatchtrial::agent_tools::ToolOutcome {
     let runner = FakeRunner::ready()
         .with_exec(FakeExec::success("for c in"))
         .with_exec(FakeExec::stdout("runcmd", ""))
-        .with_exec(FakeExec::stdout_once("rc:", markers))
+        .with_exec(markers)
         .with_exec(probe);
     let mut tools = executor(&runner, config(1000, 1000, 30));
     tools.execute(&call("run_tests", json!({})), deadline())
+}
+
+#[test]
+fn a_failed_or_unusable_marker_collection_is_stop_unconfirmed() {
+    // The collection command itself must succeed, and `.rc` must be numeric:
+    // otherwise no row of the arbitration can be trusted, even when the probe
+    // confirms the group is gone.
+    let complete = "rc:1:0\ndone:1:0\ntimeout:0\npgid:1:42\n";
+    let failed_reader = run_tests_with_markers(
+        FakeExec::failing_stdout_once("rc:", complete, 1),
+        FakeExec::stdout("stop-probe", "LIVE 0\n"),
+    );
+    assert_eq!(
+        failed_reader.interrupted,
+        Some(Interrupted::StopUnconfirmed),
+        "a collection command that reports failure must not be trusted: {failed_reader:?}"
+    );
+    assert!(!failed_reader.ok);
+    for markers in [
+        "rc:1:abc\ndone:1:0\ntimeout:0\npgid:1:42\n",
+        "rc:1:9x\ndone:1:0\ntimeout:0\npgid:1:42\n",
+    ] {
+        let outcome = run_tests_with(markers, "LIVE 0\n");
+        assert_eq!(
+            outcome.interrupted,
+            Some(Interrupted::StopUnconfirmed),
+            "a non-numeric .rc must not complete the run: {outcome:?}"
+        );
+        assert!(!outcome.ok);
+    }
+    let clean = run_tests_with(complete, "LIVE 0\n");
+    assert!(clean.ok, "{clean:?}");
 }
 
 #[test]
