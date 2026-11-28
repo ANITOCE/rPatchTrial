@@ -3,7 +3,9 @@
 use std::time::Duration;
 
 use rpatchtrial::agent_tools::{ContainerToolExecutor, Interrupted, ToolExecutor};
-use rpatchtrial::docker::{self, ContainerRunner, ContainerSpec, DockerCli, TimeoutPhase};
+use rpatchtrial::docker::{
+    self, ContainerId, ContainerRunner, ContainerSpec, DockerCli, TimeoutPhase,
+};
 use rpatchtrial::model::ToolCall;
 use rpatchtrial::run_config::{parse_config, ResolvedConfig};
 use rpatchtrial::task::Budgets;
@@ -253,5 +255,194 @@ fn wrapper_controls_in_the_fixed_image() {
         )
         .expect("kill newline group");
 
+    replay_wrapper_boundaries(&runner, &container);
+
     runner.remove(&container).expect("remove container");
+}
+
+/// Reads one marker file, returning `absent` when it does not exist.
+fn marker(runner: &DockerCli, container: &ContainerId, path: &str) -> String {
+    let output = runner
+        .exec(
+            container,
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "if [ -e \"$1\" ]; then cat -- \"$1\"; else printf absent; fi".to_string(),
+                "sh".to_string(),
+                path.to_string(),
+            ],
+            Duration::from_secs(10),
+        )
+        .expect("read marker");
+    output.stdout.trim().to_string()
+}
+
+fn run_wrapper(
+    runner: &DockerCli,
+    container: &ContainerId,
+    seq: &str,
+    limit: &str,
+    command: &[&str],
+    pre_create: Option<&str>,
+) -> i32 {
+    if let Some(path) = pre_create {
+        runner
+            .exec(
+                container,
+                &[
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    "mkdir -p -- \"$1\"".to_string(),
+                    "sh".to_string(),
+                    path.to_string(),
+                ],
+                Duration::from_secs(10),
+            )
+            .expect("pre-create");
+    }
+    let (outer, inner) = rpatchtrial::agent_tools::run_tests_scripts();
+    let mut argv = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        outer.to_string(),
+        "sh".to_string(),
+        format!("/tmp/{seq}.rc"),
+        format!("/tmp/{seq}.done"),
+        format!("/tmp/{seq}.pgid"),
+        format!("/tmp/{seq}.timeout"),
+        format!("/tmp/{seq}.state"),
+        limit.to_string(),
+        inner.to_string(),
+        "sh".to_string(),
+        "-c".to_string(),
+        "cd \"$1\" || exit 126; shift; exec \"$@\"".to_string(),
+        "sh".to_string(),
+        "/workspace/repo".to_string(),
+    ];
+    argv.extend(command.iter().map(|part| part.to_string()));
+    runner
+        .exec(container, &argv, Duration::from_secs(60))
+        .expect("wrapper run")
+        .status
+}
+
+/// T033: every reproducible boundary of the candidate's own wrapper scripts,
+/// not a private copy. The remaining rows (`.rc` unreadable, `/proc` not
+/// readable) are covered by the judgement-table unit test.
+fn replay_wrapper_boundaries(runner: &DockerCli, container: &ContainerId) {
+    let status = run_wrapper(runner, container, "b1", "5s", &["echo", "ok"], None);
+    println!(
+        "row6 normal: status={status} rc={} done={} timeout={}",
+        marker(runner, container, "/tmp/b1.rc"),
+        marker(runner, container, "/tmp/b1.done"),
+        marker(runner, container, "/tmp/b1.timeout"),
+    );
+    assert_eq!(status, 0);
+    assert_eq!(marker(runner, container, "/tmp/b1.done"), "0");
+    assert_eq!(marker(runner, container, "/tmp/b1.timeout"), "absent");
+    assert_eq!(marker(runner, container, "/tmp/b1.rc"), "0");
+
+    // An unusable limit must not make the watchdog fire.
+    let status = run_wrapper(runner, container, "b2", "abc", &["echo", "ok"], None);
+    println!(
+        "row6 early timer failure: status={status} done={} timeout={}",
+        marker(runner, container, "/tmp/b2.done"),
+        marker(runner, container, "/tmp/b2.timeout"),
+    );
+    assert_eq!(status, 0);
+    assert_eq!(marker(runner, container, "/tmp/b2.done"), "0");
+    assert_eq!(marker(runner, container, "/tmp/b2.timeout"), "absent");
+
+    let status = run_wrapper(
+        runner,
+        container,
+        "b3",
+        "1s",
+        &["sh", "-c", "sleep 30 & sleep 30"],
+        None,
+    );
+    println!(
+        "row8 timeout: status={status} rc={} done={} timeout={}",
+        marker(runner, container, "/tmp/b3.rc"),
+        marker(runner, container, "/tmp/b3.done"),
+        marker(runner, container, "/tmp/b3.timeout"),
+    );
+    assert_eq!(status, 0);
+    assert_eq!(marker(runner, container, "/tmp/b3.rc"), "137");
+    assert_eq!(marker(runner, container, "/tmp/b3.done"), "absent");
+    assert!(marker(runner, container, "/tmp/b3.timeout").contains("fired"));
+
+    // The command itself steals the arbitration directory, so the completion
+    // marker can never be written: 137 without a timer marker.
+    let status = run_wrapper(
+        runner,
+        container,
+        "b4",
+        "5s",
+        &["sh", "-c", "mkdir -p /tmp/b4.state; exit 0"],
+        None,
+    );
+    println!(
+        "row10 arbitration lost: status={status} rc={} done={} timeout={}",
+        marker(runner, container, "/tmp/b4.rc"),
+        marker(runner, container, "/tmp/b4.done"),
+        marker(runner, container, "/tmp/b4.timeout"),
+    );
+    assert_eq!(status, 0);
+    assert_eq!(marker(runner, container, "/tmp/b4.rc"), "137");
+    assert_eq!(marker(runner, container, "/tmp/b4.done"), "absent");
+    assert_eq!(marker(runner, container, "/tmp/b4.timeout"), "absent");
+
+    // A `.rc` path that cannot be cleared makes the outer wrapper give up
+    // before the command runs (`rm -f` over a directory fails).
+    let status = run_wrapper(
+        runner,
+        container,
+        "b5",
+        "5s",
+        &["echo", "ok"],
+        Some("/tmp/b5.rc"),
+    );
+    println!(
+        "row1 outer failure: status={status} done={}",
+        marker(runner, container, "/tmp/b5.done"),
+    );
+    assert!(matches!(status, 90 | 91), "outer failure code {status}");
+    assert_eq!(marker(runner, container, "/tmp/b5.done"), "absent");
+
+    let status = run_wrapper(
+        runner,
+        container,
+        "b6",
+        "5s",
+        &["definitely-not-a-command"],
+        None,
+    );
+    println!(
+        "row5 command missing: status={status} done={}",
+        marker(runner, container, "/tmp/b6.done"),
+    );
+    assert_eq!(status, 0);
+    assert_eq!(marker(runner, container, "/tmp/b6.done"), "127");
+
+    // Killing the group from inside leaves neither marker behind.
+    let status = run_wrapper(
+        runner,
+        container,
+        "b7",
+        "30s",
+        &["sh", "-c", "kill -KILL -0"],
+        None,
+    );
+    println!(
+        "row10 external stop: status={status} rc={} done={} timeout={}",
+        marker(runner, container, "/tmp/b7.rc"),
+        marker(runner, container, "/tmp/b7.done"),
+        marker(runner, container, "/tmp/b7.timeout"),
+    );
+    assert_eq!(status, 0);
+    assert_eq!(marker(runner, container, "/tmp/b7.done"), "absent");
+    assert_eq!(marker(runner, container, "/tmp/b7.timeout"), "absent");
+    assert_eq!(marker(runner, container, "/tmp/b7.rc"), "137");
 }

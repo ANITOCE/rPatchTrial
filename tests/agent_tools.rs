@@ -1,8 +1,9 @@
 use std::time::{Duration, Instant};
 
 use rpatchtrial::agent_tools::{
-    container_path, truncate_output, validate_path, ContainerToolExecutor, Interrupted, ToolError,
-    ToolExecutor,
+    classify_wrapper, container_path, resolve_wrapper, truncate_output, validate_path,
+    ContainerToolExecutor, Interrupted, MarkerState, ToolError, ToolExecutor, WrapperDecision,
+    WrapperVerdict,
 };
 use rpatchtrial::docker::{FakeExec, FakeRunner, WriteFileFailure};
 use rpatchtrial::error::{ErrorCode, Stage};
@@ -538,6 +539,210 @@ fn observations_feed_scripted_matches() {
             error_code: Some("not-found".to_string()),
             exit_code: None,
             output: observation.output.clone(),
+        }
+    );
+}
+
+fn markers(rc: Option<&str>, done: Option<&str>, timeout: bool, pgid: Option<&str>) -> MarkerState {
+    MarkerState {
+        rc: rc.map(str::to_string),
+        done: done.map(str::to_string),
+        timeout,
+        pgid: pgid.map(str::to_string),
+    }
+}
+
+type JudgementCase = (&'static str, i32, Option<MarkerState>, Option<bool>, WrapperVerdict);
+
+/// T033: the eleven rows of `contracts/model-tools.md` §3.5, first match wins.
+#[test]
+fn the_wrapper_judgement_table_matches_the_contract() {
+    let cases: Vec<JudgementCase> = vec![
+        (
+            "row 1 outer marker failure",
+            90,
+            Some(markers(Some("0"), Some("0"), false, Some("11"))),
+            None,
+            WrapperVerdict::Environment("the wrapper could not establish its markers"),
+        ),
+        (
+            "row 1 outer rc failure",
+            91,
+            None,
+            None,
+            WrapperVerdict::Environment("the wrapper could not establish its markers"),
+        ),
+        (
+            "row 2 host deadline",
+            -1,
+            None,
+            None,
+            WrapperVerdict::StopUnconfirmed {
+                contradiction: false,
+            },
+        ),
+        (
+            "row 3 wrapper never finished",
+            0,
+            Some(markers(None, None, false, None)),
+            None,
+            WrapperVerdict::StopUnconfirmed {
+                contradiction: false,
+            },
+        ),
+        (
+            "row 3 markers unreadable",
+            0,
+            None,
+            None,
+            WrapperVerdict::StopUnconfirmed {
+                contradiction: false,
+            },
+        ),
+        (
+            "row 4 inner self check 90",
+            0,
+            Some(markers(Some("90"), None, false, None)),
+            None,
+            WrapperVerdict::Environment("the inner wrapper failed its own checks"),
+        ),
+        (
+            "row 4 inner self check 91",
+            0,
+            Some(markers(Some("91"), None, false, Some("12"))),
+            None,
+            WrapperVerdict::Environment("the inner wrapper failed its own checks"),
+        ),
+        (
+            "row 5 command missing 127",
+            0,
+            Some(markers(Some("0"), Some("127"), false, Some("13"))),
+            None,
+            WrapperVerdict::Environment("the development-test command could not start"),
+        ),
+        (
+            "row 5 command missing 126",
+            0,
+            Some(markers(Some("0"), Some("126"), false, Some("13"))),
+            None,
+            WrapperVerdict::Environment("the development-test command could not start"),
+        ),
+        (
+            "row 6 natural return with live zero",
+            0,
+            Some(markers(Some("0"), Some("1"), false, Some("14"))),
+            Some(true),
+            WrapperVerdict::Returned { exit_code: 1 },
+        ),
+        (
+            "row 6 natural 90 is an ordinary exit code",
+            0,
+            Some(markers(Some("0"), Some("90"), false, Some("14"))),
+            Some(true),
+            WrapperVerdict::Returned { exit_code: 90 },
+        ),
+        (
+            "row 6 natural 137 is an ordinary exit code",
+            0,
+            Some(markers(Some("0"), Some("137"), false, Some("14"))),
+            Some(true),
+            WrapperVerdict::Returned { exit_code: 137 },
+        ),
+        (
+            "row 7 returned but group still alive",
+            0,
+            Some(markers(Some("0"), Some("0"), false, Some("14"))),
+            Some(false),
+            WrapperVerdict::StopUnconfirmed {
+                contradiction: false,
+            },
+        ),
+        (
+            "row 7 returned but probe unknown",
+            0,
+            Some(markers(Some("0"), Some("0"), false, Some("14"))),
+            None,
+            WrapperVerdict::StopUnconfirmed {
+                contradiction: false,
+            },
+        ),
+        (
+            "row 8 timer fired and group stopped",
+            0,
+            Some(markers(Some("137"), None, true, Some("15"))),
+            Some(true),
+            WrapperVerdict::TimedOut,
+        ),
+        (
+            "row 9 timer fired but group alive",
+            0,
+            Some(markers(Some("137"), None, true, Some("15"))),
+            Some(false),
+            WrapperVerdict::StopUnconfirmed {
+                contradiction: false,
+            },
+        ),
+        (
+            "row 9 timer fired without 137",
+            0,
+            Some(markers(Some("0"), None, true, Some("15"))),
+            Some(true),
+            WrapperVerdict::StopUnconfirmed {
+                contradiction: false,
+            },
+        ),
+        (
+            "row 9 timer fired without a valid group",
+            0,
+            Some(markers(Some("137"), None, true, Some("0"))),
+            Some(true),
+            WrapperVerdict::StopUnconfirmed {
+                contradiction: false,
+            },
+        ),
+        (
+            "row 9 timer fired without any group",
+            0,
+            Some(markers(Some("137"), None, true, None)),
+            Some(true),
+            WrapperVerdict::StopUnconfirmed {
+                contradiction: false,
+            },
+        ),
+        (
+            "row 10 external stop",
+            0,
+            Some(markers(Some("0"), None, false, Some("16"))),
+            None,
+            WrapperVerdict::StopUnconfirmed {
+                contradiction: false,
+            },
+        ),
+        (
+            "row 11 broken arbitration",
+            0,
+            Some(markers(Some("137"), Some("0"), true, Some("17"))),
+            Some(true),
+            WrapperVerdict::StopUnconfirmed {
+                contradiction: true,
+            },
+        ),
+    ];
+    for (name, status, state, stopped, expected) in cases {
+        let decision = classify_wrapper(status, state.as_ref());
+        let verdict = resolve_wrapper(&decision, stopped);
+        assert_eq!(verdict, expected, "{name}");
+    }
+}
+
+#[test]
+fn a_timed_out_run_that_could_not_be_confirmed_never_reports_a_normal_exit() {
+    let decision = classify_wrapper(0, Some(&markers(Some("137"), None, true, None)));
+    assert_eq!(decision, WrapperDecision::Timed { confirmable: false });
+    assert_eq!(
+        resolve_wrapper(&decision, Some(true)),
+        WrapperVerdict::StopUnconfirmed {
+            contradiction: false
         }
     );
 }

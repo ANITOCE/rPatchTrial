@@ -375,6 +375,142 @@ pub fn stop_probe_script() -> &'static str {
     STOP_PROBE
 }
 
+/// The outer and inner wrapper scripts `run_tests` installs.
+///
+/// Exposed so the acceptance replay can exercise the candidate's own scripts
+/// instead of a private copy.
+pub fn run_tests_scripts() -> (&'static str, &'static str) {
+    (OUTER_WRAPPER, INNER_WRAPPER)
+}
+
+/// One row-by-row decision from `contracts/model-tools.md` §3.5.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WrapperDecision {
+    /// Row 1: the outer wrapper could not create its markers.
+    OuterFailure,
+    /// Row 2: the host deadline or `docker exec` itself failed.
+    HostFailure,
+    /// Row 3: the wrapper never finished writing `.rc`.
+    Unfinished,
+    /// Row 4: the inner wrapper failed its own self checks.
+    InnerSelfCheck,
+    /// Row 5: the command could not start.
+    CommandMissing(String),
+    /// Row 6/7: the command returned before the timer fired.
+    Returned { done: String },
+    /// Row 8/9: the timer fired; `confirmable` says the markers agree.
+    Timed { confirmable: bool },
+    /// Row 10: no completion marker and no timer marker.
+    ExternalStop,
+    /// Row 11: completion and timer markers contradict each other.
+    Ambiguous,
+}
+
+/// Final verdict for one wrapped execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WrapperVerdict {
+    /// Terminate the run as `tool-environment`.
+    Environment(&'static str),
+    /// Terminate the run as "stop could not be confirmed".
+    StopUnconfirmed { contradiction: bool },
+    /// The command returned on its own; its status is ordinary feedback.
+    Returned { exit_code: i32 },
+    /// The timer fired and the group is confirmed stopped.
+    TimedOut,
+}
+
+/// Classifies the wrapper facts that do not need the process-group probe.
+///
+/// The table is evaluated top to bottom and the first match wins; rows 6–9
+/// need the probe result and are finished by [`resolve_wrapper`].
+pub fn classify_wrapper(status: i32, markers: Option<&MarkerState>) -> WrapperDecision {
+    if matches!(status, 90 | 91) {
+        return WrapperDecision::OuterFailure;
+    }
+    if status != 0 {
+        return WrapperDecision::HostFailure;
+    }
+    let Some(markers) = markers else {
+        return WrapperDecision::Unfinished;
+    };
+    let Some(rc) = markers.rc.as_deref() else {
+        return WrapperDecision::Unfinished;
+    };
+    if let Some(done) = markers.done.as_deref() {
+        if markers.timeout {
+            return WrapperDecision::Ambiguous;
+        }
+        if matches!(done, "126" | "127") {
+            return WrapperDecision::CommandMissing(done.to_string());
+        }
+        return WrapperDecision::Returned {
+            done: done.to_string(),
+        };
+    }
+    if matches!(rc, "90" | "91") {
+        return WrapperDecision::InnerSelfCheck;
+    }
+    if markers.timeout {
+        let confirmable = rc == "137"
+            && markers
+                .pgid
+                .as_deref()
+                .and_then(|value| value.parse::<u64>().ok())
+                .is_some_and(|value| value > 0);
+        return WrapperDecision::Timed { confirmable };
+    }
+    WrapperDecision::ExternalStop
+}
+
+/// Finishes a decision with the process-group probe result.
+///
+/// `stopped` is `Some(true)` only when the probe reported `LIVE 0`.
+pub fn resolve_wrapper(decision: &WrapperDecision, stopped: Option<bool>) -> WrapperVerdict {
+    match decision {
+        WrapperDecision::OuterFailure => {
+            WrapperVerdict::Environment("the wrapper could not establish its markers")
+        }
+        WrapperDecision::HostFailure => WrapperVerdict::StopUnconfirmed {
+            contradiction: false,
+        },
+        WrapperDecision::Unfinished => WrapperVerdict::StopUnconfirmed {
+            contradiction: false,
+        },
+        WrapperDecision::InnerSelfCheck => {
+            WrapperVerdict::Environment("the inner wrapper failed its own checks")
+        }
+        WrapperDecision::CommandMissing(_) => {
+            WrapperVerdict::Environment("the development-test command could not start")
+        }
+        WrapperDecision::Returned { done } => {
+            if stopped == Some(true) {
+                WrapperVerdict::Returned {
+                    exit_code: done.parse::<i32>().unwrap_or(-1),
+                }
+            } else {
+                WrapperVerdict::StopUnconfirmed {
+                    contradiction: false,
+                }
+            }
+        }
+        WrapperDecision::Timed { confirmable } => {
+            if *confirmable && stopped == Some(true) {
+                WrapperVerdict::TimedOut
+            } else {
+                WrapperVerdict::StopUnconfirmed {
+                    contradiction: false,
+                }
+            }
+        }
+        WrapperDecision::ExternalStop => WrapperVerdict::StopUnconfirmed {
+            contradiction: false,
+        },
+        WrapperDecision::Ambiguous => WrapperVerdict::StopUnconfirmed {
+            contradiction: true,
+        },
+    }
+}
+
 const OUTER_WRAPPER: &str = r#"
 rcfile=$1; donefile=$2; pgfile=$3; tofile=$4; statefile=$5; limit=$6; inner=$7; shift 7
 rm -f -- "$rcfile" "$donefile" "$pgfile" "$tofile" || exit 90
@@ -442,11 +578,11 @@ exit "$rc"
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct MarkerState {
-    rc: Option<String>,
-    done: Option<String>,
-    timeout: bool,
-    pgid: Option<String>,
+pub struct MarkerState {
+    pub rc: Option<String>,
+    pub done: Option<String>,
+    pub timeout: bool,
+    pub pgid: Option<String>,
 }
 
 fn marker_value(value: &str) -> Option<String> {
@@ -683,7 +819,10 @@ impl ContainerToolExecutor<'_> {
         let host_timeout = effective + Duration::from_secs(5);
         let output = match self.runner.exec(&self.container, &command, host_timeout) {
             Ok(output) => output,
-            Err(CommandFailure::TimedOut) => return self.stop_outcome(input.clone()),
+            Err(CommandFailure::TimedOut) => {
+                let verdict = resolve_wrapper(&WrapperDecision::HostFailure, None);
+                return self.verdict_outcome(input.clone(), verdict);
+            }
             Err(failure) => {
                 return self.environment_outcome(
                     input.clone(),
@@ -691,98 +830,79 @@ impl ContainerToolExecutor<'_> {
                 )
             }
         };
-        if matches!(output.status, 90 | 91) {
-            return self.environment_outcome(
-                input.clone(),
-                format!(
-                    "wrapper could not establish its markers (exit {})",
-                    output.status
-                ),
-            );
-        }
-        if output.status != 0 {
-            return self.stop_outcome(input.clone());
-        }
-        let markers_command = vec![
-            "sh".to_string(),
-            "-c".to_string(),
-            MARKER_READER.to_string(),
-            "sh".to_string(),
-            rc,
-            done,
-            timeout,
-            pgid.clone(),
-        ];
-        let markers_exec =
+        let markers = if output.status == 0 {
+            let markers_command = vec![
+                "sh".to_string(),
+                "-c".to_string(),
+                MARKER_READER.to_string(),
+                "sh".to_string(),
+                rc,
+                done,
+                timeout,
+                pgid.clone(),
+            ];
             match self
                 .runner
                 .exec(&self.container, &markers_command, CLEANUP_TIMEOUT)
             {
-                Ok(output) => output,
-                Err(_) => return self.stop_outcome(input.clone()),
-            };
-        let markers = match parse_markers(&markers_exec.stdout) {
-            Some(markers) => markers,
-            None => return self.stop_outcome(input.clone()),
-        };
-        let Some(rc_value) = markers.rc.as_deref() else {
-            return self.stop_outcome(input.clone());
-        };
-        let done_present = markers.done.is_some();
-        if !done_present && (rc_value == "90" || rc_value == "91") {
-            return self.environment_outcome(
-                input.clone(),
-                format!("inner wrapper failed its own checks ({rc_value})"),
-            );
-        }
-        if done_present
-            && !markers.timeout
-            && matches!(markers.done.as_deref(), Some("126" | "127"))
-        {
-            return self.environment_outcome(
-                input.clone(),
-                "the development-test command could not start".to_string(),
-            );
-        }
-        if done_present && markers.timeout {
-            let mut outcome = self.stop_outcome(input.clone());
-            outcome
-                .warnings
-                .push("execution markers contradicted the arbitration".to_string());
-            return outcome;
-        }
-        let stopped = self.probe_group(markers.pgid.as_deref(), CLEANUP_TIMEOUT);
-        if done_present {
-            let exit_code = markers
-                .done
-                .as_deref()
-                .and_then(|value| value.parse::<i32>().ok())
-                .unwrap_or(-1);
-            if stopped != Some(true) {
-                return self.stop_outcome(input.clone());
+                Ok(exec) => parse_markers(&exec.stdout),
+                Err(_) => None,
             }
+        } else {
+            None
+        };
+        let decision = classify_wrapper(output.status, markers.as_ref());
+        let stopped = match &decision {
+            WrapperDecision::Returned { .. } => self.probe_group(
+                markers.as_ref().and_then(|state| state.pgid.as_deref()),
+                CLEANUP_TIMEOUT,
+            ),
+            WrapperDecision::Timed { .. } => self.probe_group(
+                markers.as_ref().and_then(|state| state.pgid.as_deref()),
+                CLEANUP_TIMEOUT,
+            ),
+            _ => None,
+        };
+        let verdict = resolve_wrapper(&decision, stopped);
+        let mut outcome = self.verdict_outcome(input.clone(), verdict);
+        if outcome.ok {
             let mut text = output.stdout;
             text.push_str(&output.stderr);
-            let mut outcome = ToolOutcome::success(input.clone(), text);
-            outcome.exit_code = Some(exit_code);
-            return outcome;
+            outcome.output = text;
+            outcome.truncated = false;
         }
-        if markers.timeout {
-            if rc_value != "137" || markers.pgid.is_none() || stopped != Some(true) {
-                return self.stop_outcome(input.clone());
+        if outcome.interrupted == Some(Interrupted::ToolTimeout) && budget_limited {
+            outcome.interrupted = Some(Interrupted::BudgetTimeout);
+        }
+        outcome
+    }
+
+    fn verdict_outcome(&self, input: Value, verdict: WrapperVerdict) -> ToolOutcome {
+        match verdict {
+            WrapperVerdict::Environment(message) => {
+                self.environment_outcome(input, message.to_string())
             }
-            let mut text = output.stdout;
-            text.push_str(&output.stderr);
-            let mut outcome = ToolOutcome::success(input.clone(), text);
-            outcome.exit_code = Some(137);
-            outcome.interrupted = Some(if budget_limited {
-                Interrupted::BudgetTimeout
-            } else {
-                Interrupted::ToolTimeout
-            });
-            return outcome;
+            WrapperVerdict::StopUnconfirmed { contradiction } => {
+                let mut outcome = self.stop_outcome(input);
+                if contradiction {
+                    outcome
+                        .warnings
+                        .push("execution markers contradicted the arbitration".to_string());
+                }
+                outcome
+            }
+            WrapperVerdict::Returned { exit_code } => {
+                let mut outcome = ToolOutcome::success(input, "");
+                outcome.exit_code = Some(exit_code);
+                outcome
+            }
+            WrapperVerdict::TimedOut => {
+                let mut outcome = ToolOutcome::success(input, "");
+                outcome.exit_code = Some(137);
+                outcome.interrupted = Some(Interrupted::ToolTimeout);
+                outcome
+            }
         }
-        self.stop_outcome(input.clone())
     }
 
     fn probe_group(&self, pgid: Option<&str>, timeout: Duration) -> Option<bool> {
