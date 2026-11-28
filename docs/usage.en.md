@@ -2,7 +2,7 @@
 
 [中文](usage.md)
 
-This document covers the three Phase 01 entry points of `rpatchtrial`: `grade`, `regrade` and `task validate`, including arguments, behavior, exit codes, error codes and grade-record fields. A desensitized record sample is available at [`examples/grade-record.sample.json`](../examples/grade-record.sample.json); the task, calibration patches and failure fixtures are described in [`tasks/shipping-threshold/README.en.md`](../tasks/shipping-threshold/README.en.md).
+This document covers the four entry points of `rpatchtrial`: Phase 02 `run`, plus the Phase 01 `grade`, `regrade` and `task validate`, including arguments, behavior, exit codes, error codes and grade-record fields. Desensitized record samples are available at [`examples/run-record.sample.json`](../examples/run-record.sample.json) and [`examples/grade-record.sample.json`](../examples/grade-record.sample.json); the task, calibration patches and failure fixtures are described in [`tasks/shipping-threshold/README.en.md`](../tasks/shipping-threshold/README.en.md).
 
 ## 1. Prerequisites
 
@@ -217,3 +217,71 @@ Every grade or regrade creates a new directory `<records-dir>/<recordId>`. A nor
 [`examples/grade-record.sample.json`](../examples/grade-record.sample.json) is a passing reference-patch grade record. The sample is desensitized: `recordId`, timestamps, paths and the container ID are fixed placeholders, while image, commit, digests and per-check results keep their real values. It contains no credentials or authorization headers.
 
 Structural record rules are enforced by JSON Schema; the CLI cross-checks the count, IDs, order and kind of `checks` against the task snapshot's `expectedChecks`, plus the task-snapshot and candidate-snapshot digests and sizes, during grading and regrade.
+
+## 10. `rpatchtrial run` (Phase 02)
+
+```text
+rpatchtrial run --task <task.json> --config <run-config.json>
+                [--records-dir <dir>] [--model-script <script.json>] [--json]
+```
+
+| Argument | Required | Description |
+| --- | --- | --- |
+| `--task` | yes | Fixed task record. |
+| `--config` | yes | Run configuration; see [`run-config.schema.json`](../specs/002-agent-run-loop/contracts/run-config.schema.json). |
+| `--records-dir` | no | Records root, default `runs`; run records, grade records and `.run.lock` live here. |
+| `--model-script` | no | Deterministic scripted model; no API key is needed. |
+| `--json` | no | Prints exactly one `RunRecord` JSON document on stdout. |
+
+`run` creates a networkless, non-root, `--cap-drop ALL` execution container at `/workspace/repo`, checks out the fixed baseline, and exposes exactly five tools: `read_file`, `write_file`, `delete_file`, `run_tests` and `commit`. The development-test command is fixed by configuration and cannot be overridden by the model. `commit.paths` accepts exactly **one literal file path**; the candidate is the Git diff of the last confirmed commit against the fixed baseline, and uncommitted changes never enter it.
+
+End reasons and exit codes:
+
+| End reason | Candidate | Grading | Exit code |
+| --- | --- | --- | --- |
+| `submitted` | required | required | grading `passed`→`0`, `failed`→`1`, `error`→`2` |
+| `budget-exhausted` | optional | required with a candidate | grading when present, otherwise `3` |
+| `ended-without-candidate` | none | none | `3` |
+| `input-failure` | none | none | `2` |
+| `tool-environment-failure` | optional | required with a candidate | grading when present, otherwise `2` |
+| `model-service-error` | optional | required with a candidate | grading when present, otherwise `2` |
+| `internal-error` | optional | required with a candidate | grading when present, otherwise `2` |
+
+Usage and configuration errors write no record and exit `64`; an unwritable run or grade record exits `70`. `usage.exhausted` is `requests` or `wall-clock`; an attempt whose remaining time equals the cap is budget exhaustion. Every HTTP attempt is recorded in `requests[]`: `turn` is the conversation turn, retries share the turn and the same `inputDigest`/`feedback`, and `feedback[]` is the full tool history carried by that attempt. Validation recomputes `feedbackDigest` from `tools[].output`.
+
+Run directory:
+
+| File | Description |
+| --- | --- |
+| `run.json` | Run record: task/config snapshots, `usage`, `endReason`, `submission`, `candidate`, `requests`, `tools`, `environment`, `grading`, `error`, `cleanup`, `timing`, `artifacts`, `warnings`. |
+| `task.json` / `task.anchored.json` | Original task bytes and the three-absolute-anchor version. |
+| `config.json` | Resolved run configuration without credentials. |
+| `candidate.patch` | Git diff when a candidate exists. |
+
+Scripted `steps` are consumed once per HTTP attempt and support `content`, `toolCalls`, `error`, `delayMs` and structured `match` (`lastToolOk`, `lastToolErrorCode`, `lastToolExitCode`, `lastToolOutputContains`). See [`tasks/shipping-threshold/run-config.example.json`](../tasks/shipping-threshold/run-config.example.json) and [`fixtures/agent-scripts/`](../tasks/shipping-threshold/fixtures/agent-scripts/).
+
+### 10.1 Regrade and recovery
+
+When `grading.regradable=true`, regrade the exact record named by `grading.recordId`; never select by directory time:
+
+```powershell
+rpatchtrial regrade --record runs/<gradeRecordId> `
+  --expect-baseline <sha> --expect-image <sha256> --expect-tests <sha256>
+```
+
+When `regradable=false` (including a grade lock-conflict record), regrade with the run directory's anchored task and frozen candidate. Before doing so, MUST verify that `task.json` bytes match `taskSource.digest`, that the anchors match field by field, and that the candidate size and digest match:
+
+```powershell
+rpatchtrial grade --task runs/<runId>/task.anchored.json `
+  --candidate runs/<runId>/candidate.patch --records-dir runs
+```
+
+That command creates a new independent grade record without a parent reference. The chosen path must match `grading.regradableReason` in `run.json`; see [`examples/run-record.sample.json`](../examples/run-record.sample.json).
+
+### 10.2 Concurrency, cleanup and credentials
+
+- `.run.lock` serializes runs sharing a records root. A later run writes an `input-failure`/`internal`/`record-lock-conflict` record before doing any work (zero requests, zero tools, no container) and exits `2`. Grading keeps the Phase 01 `.lock`; it is a different file.
+- The execution container is removed before grading. `cleanup.verified=true` only when `docker inspect` explicitly reports it missing. `verified` and `containerRemoved` are true together; an unverified cleanup only adds a warning and never changes the end reason or grading verdict.
+- Tool timeouts are proven by the wrapper watchdog marker plus a same-user process-group probe. Only stdout `LIVE 0` counts as stopped; any read failure or live process ends the run as "stop unconfirmed".
+- Credentials only come from the environment variable named by `config.model.apiKeyEnv`; records, logs, stdout and stderr never contain the value.
+

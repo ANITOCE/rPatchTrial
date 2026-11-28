@@ -2,7 +2,7 @@
 
 [English](usage.en.md)
 
-本文件说明 `rpatchtrial` Phase 01 的三个入口：`grade`、`regrade` 与 `task validate`。内容包括参数、行为、退出码、错误代码和评分记录字段。去敏记录样例见 [`examples/grade-record.sample.json`](../examples/grade-record.sample.json)，题目与校准补丁见 [`tasks/shipping-threshold/README.md`](../tasks/shipping-threshold/README.md)。
+本文件说明 `rpatchtrial` 的四个入口：Phase 02 的 `run`，以及 Phase 01 的 `grade`、`regrade` 与 `task validate`。内容包括参数、行为、退出码、错误代码和评分记录字段。去敏记录样例见 [`examples/run-record.sample.json`](../examples/run-record.sample.json) 与 [`examples/grade-record.sample.json`](../examples/grade-record.sample.json)，题目与校准补丁见 [`tasks/shipping-threshold/README.md`](../tasks/shipping-threshold/README.md)。
 
 ## 1. 前置条件
 
@@ -217,3 +217,71 @@ rpatchtrial regrade --record <record-dir>
 [`examples/grade-record.sample.json`](../examples/grade-record.sample.json) 是一次通过的参考补丁评分记录。样例已去敏：`recordId`、时间、路径和容器 ID 为固定占位值，镜像、提交、摘要与逐项结果保留真实值，且不含任何凭据或授权头。
 
 记录的结构规则由 JSON Schema 校验；`checks` 与任务快照 `expectedChecks` 的数量、ID、顺序和 kind 一致性，以及任务快照、候选快照的摘要和大小核对由 CLI 在评分与重判时交叉校验。
+
+## 10. `rpatchtrial run`（Phase 02）
+
+```text
+rpatchtrial run --task <task.json> --config <run-config.json>
+                [--records-dir <dir>] [--model-script <script.json>] [--json]
+```
+
+| 参数 | 必填 | 说明 |
+| --- | --- | --- |
+| `--task` | 是 | 固定任务记录。 |
+| `--config` | 是 | 运行配置；字段见 [`run-config.schema.json`](../specs/002-agent-run-loop/contracts/run-config.schema.json)。 |
+| `--records-dir` | 否 | 记录根目录，默认 `runs`；运行记录、评分记录与 `.run.lock` 都在这里。 |
+| `--model-script` | 否 | 确定性脚本模型；启用时不需要 API 密钥。 |
+| `--json` | 否 | stdout 只输出一条 `RunRecord` JSON。 |
+
+`run` 在 `/workspace/repo` 创建无网络、非 root、`--cap-drop ALL` 的执行容器，从固定基准检出，要求模型通过 `read_file`、`write_file`、`delete_file`、`run_tests`、`commit` 五类工具工作。开发测试命令由配置固定；模型不能覆盖。`commit.paths` 只接受**一个文件的字面路径**；候选是最后一次已确认提交相对固定基准的 Git 差异，未提交改动不会进入候选。
+
+结束原因与退出码：
+
+| 结束原因 | 候选 | 评分 | 退出码 |
+| --- | --- | --- | --- |
+| `submitted` | 必有 | 必有 | 评分 `passed`→`0`、`failed`→`1`、`error`→`2` |
+| `budget-exhausted` | 可有 | 有候选时必有 | 有候选按评分，否则 `3` |
+| `ended-without-candidate` | 必无 | 必无 | `3` |
+| `input-failure` | 必无 | 必无 | `2` |
+| `tool-environment-failure` | 可有 | 有候选时必有 | 有候选按评分，否则 `2` |
+| `model-service-error` | 可有 | 有候选时必有 | 有候选按评分，否则 `2` |
+| `internal-error` | 可有 | 有候选时必有 | 有候选按评分，否则 `2` |
+
+始终不写记录的用法/配置错误退出 `64`；运行记录或评分记录无法写入退出 `70`。预算耗尽时 `usage.exhausted` 为 `requests` 或 `wall-clock`；到达截止的等值尝试按预算耗尽处理。同一记录的每个 HTTP 尝试都写入 `requests[]`：`turn` 是对话轮次，重试与原尝试同轮次且 `inputDigest`/`feedback` 相同；`feedback[]` 是该次发送消息历史中的全部工具结果，校验时按 `tools[].output` 重算 `feedbackDigest`。
+
+运行目录：
+
+| 文件 | 说明 |
+| --- | --- |
+| `run.json` | 运行记录：任务与配置快照、`usage`、`endReason`、`submission`、`candidate`、`requests`、`tools`、`environment`、`grading`、`error`、`cleanup`、`timing`、`artifacts`、`warnings`。 |
+| `task.json` / `task.anchored.json` | 任务原始字节与三个绝对路径锚点版本。 |
+| `config.json` | 解析后的运行配置（不含凭据）。 |
+| `candidate.patch` | 有候选时的 Git 差异。 |
+
+脚本模型的 `steps` 按每次 HTTP 尝试消费，支持 `content`、`toolCalls`、`error`、`delayMs` 与结构化 `match`（`lastToolOk`、`lastToolErrorCode`、`lastToolExitCode`、`lastToolOutputContains`）。样例见 [`tasks/shipping-threshold/run-config.example.json`](../tasks/shipping-threshold/run-config.example.json) 与 [`fixtures/agent-scripts/`](../tasks/shipping-threshold/fixtures/agent-scripts/)。
+
+### 10.1 重判与恢复
+
+`grading.regradable=true` 时，用运行记录的 `grading.recordId` 精确重判，不按目录时间挑选：
+
+```powershell
+rpatchtrial regrade --record runs/<gradeRecordId> `
+  --expect-baseline <sha> --expect-image <sha256> --expect-tests <sha256>
+```
+
+`regradable=false`（含评分锁冲突记录）时，用运行目录的锚点任务与冻结候选重新评分。执行前 MUST 核对 `task.json` 字节摘要等于 `taskSource.digest`、锚点逐字段一致、补丁大小与摘要一致：
+
+```powershell
+rpatchtrial grade --task runs/<runId>/task.anchored.json `
+  --candidate runs/<runId>/candidate.patch --records-dir runs
+```
+
+该命令生成新的独立评分记录，不建立父引用。选择与 `run.json` 的 `grading.regradableReason` 必须一致；样例见 [`examples/run-record.sample.json`](../examples/run-record.sample.json)。
+
+### 10.2 并发、清理与凭据
+
+- 同一记录根使用 `.run.lock` 串行化；后启动的运行在开始工作前写出 `input-failure`/`internal`/`record-lock-conflict` 记录（零请求、零工具、未创建容器）并退出 `2`。评分沿用 Phase 01 的 `.lock`，与 `.run.lock` 不同。
+- 执行容器在评分前移除；只有 `docker inspect` **明确报告不存在**才记 `cleanup.verified=true`。`verified` 与 `containerRemoved` 同真同假；复核未通过只记警告，不改变结束原因或评分结论。
+- 容器内工具超时由包装脚本的看门狗标记与同用户进程组探针分别证明；探针只认 stdout 的 `LIVE 0`，任何读取失败或存活进程都按“停止未确认”终止运行。
+- 凭据只来自 `config.model.apiKeyEnv` 指向的环境变量；运行记录、日志、stdout/stderr 均不含凭据值。
+
