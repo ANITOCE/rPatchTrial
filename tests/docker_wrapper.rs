@@ -256,6 +256,7 @@ fn wrapper_controls_in_the_fixed_image() {
         .expect("kill newline group");
 
     replay_wrapper_boundaries(&runner, &container);
+    replay_wrapper_boundaries_round2(&runner, &container);
 
     runner.remove(&container).expect("remove container");
 }
@@ -325,6 +326,143 @@ fn run_wrapper(
         .exec(container, &argv, Duration::from_secs(60))
         .expect("wrapper run")
         .status
+}
+
+fn run_wrapper_paths(
+    runner: &DockerCli,
+    container: &ContainerId,
+    paths: [String; 5],
+    limit: &str,
+    command: &[&str],
+) -> i32 {
+    let (outer, inner) = rpatchtrial::agent_tools::run_tests_scripts();
+    let mut argv = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        outer.to_string(),
+        "sh".to_string(),
+        paths[0].clone(),
+        paths[1].clone(),
+        paths[2].clone(),
+        paths[3].clone(),
+        paths[4].clone(),
+        limit.to_string(),
+        inner.to_string(),
+        "sh".to_string(),
+        "-c".to_string(),
+        "cd \"$1\" || exit 126; shift; exec \"$@\"".to_string(),
+        "sh".to_string(),
+        "/workspace/repo".to_string(),
+    ];
+    argv.extend(command.iter().map(|part| part.to_string()));
+    runner
+        .exec(container, &argv, Duration::from_secs(60))
+        .expect("wrapper run")
+        .status
+}
+
+fn paths_for(seq: &str) -> [String; 5] {
+    [
+        format!("/tmp/{seq}.rc"),
+        format!("/tmp/{seq}.done"),
+        format!("/tmp/{seq}.pgid"),
+        format!("/tmp/{seq}.timeout"),
+        format!("/tmp/{seq}.state"),
+    ]
+}
+
+/// Starts the candidate wrapper in the background so the group can be probed
+/// while the command is still running.
+fn start_wrapper_background(
+    runner: &DockerCli,
+    container: &ContainerId,
+    seq: &str,
+    limit: &str,
+    command: &[&str],
+) {
+    let (outer, inner) = rpatchtrial::agent_tools::run_tests_scripts();
+    let paths = paths_for(seq);
+    let mut argv = vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "\"$@\" >/dev/null 2>&1 & printf started".to_string(),
+        "sh".to_string(),
+        "sh".to_string(),
+        "-c".to_string(),
+        outer.to_string(),
+        "sh".to_string(),
+        paths[0].clone(),
+        paths[1].clone(),
+        paths[2].clone(),
+        paths[3].clone(),
+        paths[4].clone(),
+        limit.to_string(),
+        inner.to_string(),
+        "sh".to_string(),
+        "-c".to_string(),
+        "cd \"$1\" || exit 126; shift; exec \"$@\"".to_string(),
+        "sh".to_string(),
+        "/workspace/repo".to_string(),
+    ];
+    argv.extend(command.iter().map(|part| part.to_string()));
+    let output = runner
+        .exec(container, &argv, Duration::from_secs(20))
+        .expect("background wrapper");
+    assert_eq!(output.status, 0, "the wrapper could not be started");
+}
+
+/// The parser rejected by P7-05 round 12: per-line `sed` mis-reads a `comm`
+/// that contains a newline. Kept only as a control for the newline replay.
+const LEGACY_PROBE: &str = r#"
+pg=$1
+n=0
+for f in /proc/[0-9]*/stat; do
+  line=$(sed 's/.*) //' "$f" 2>/dev/null | sed -n 1p) || continue
+  set -- $line
+  [ "$3" = "$pg" ] || continue
+  n=$((n + 1))
+done
+printf "LIVE %s\n" "$n"
+"#;
+
+fn legacy_probe(runner: &DockerCli, container: &ContainerId, pgid: &str) -> String {
+    runner
+        .exec(
+            container,
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                LEGACY_PROBE.to_string(),
+                "legacy-probe".to_string(),
+                pgid.to_string(),
+            ],
+            Duration::from_secs(10),
+        )
+        .expect("legacy probe")
+        .stdout
+        .trim()
+        .to_string()
+}
+
+fn wait_for_pgid(runner: &DockerCli, container: &ContainerId, seq: &str) -> String {
+    for _ in 0..50 {
+        let value = marker(runner, container, &format!("/tmp/{seq}.pgid"));
+        if value != "absent" && !value.is_empty() {
+            return value;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("{seq} never wrote its process group");
+}
+
+fn wait_for_live_zero(probe: &dyn Fn(&str) -> String, pgid: &str) {
+    for _ in 0..30 {
+        if probe(pgid) == "LIVE 0" {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the group {pgid} never reached LIVE 0");
 }
 
 /// T033: every reproducible boundary of the candidate's own wrapper scripts,
@@ -445,4 +583,170 @@ fn replay_wrapper_boundaries(runner: &DockerCli, container: &ContainerId) {
     assert_eq!(marker(runner, container, "/tmp/b7.done"), "absent");
     assert_eq!(marker(runner, container, "/tmp/b7.timeout"), "absent");
     assert_eq!(marker(runner, container, "/tmp/b7.rc"), "137");
+}
+
+/// T033 round 2: the boundaries the first replay could not reach — a real
+/// deadline race, an unreaped zombie, a newline `comm` through the wrapper,
+/// a natural 91 and an outer marker-write failure with 91.
+fn replay_wrapper_boundaries_round2(runner: &DockerCli, container: &ContainerId) {
+    // Completion and deadline in the same second, three times: exactly one
+    // marker may win each round.
+    for (round, seq) in ["c1", "c2", "c3"].iter().enumerate() {
+        let status = run_wrapper(runner, container, seq, "1s", &["sleep", "1"], None);
+        let done = marker(runner, container, &format!("/tmp/{seq}.done"));
+        let fired = marker(runner, container, &format!("/tmp/{seq}.timeout"));
+        println!(
+            "race {round}: status={status} done={done} timeout={fired} rc={}",
+            marker(runner, container, &format!("/tmp/{seq}.rc"))
+        );
+        assert_eq!(status, 0);
+        assert_ne!(
+            done == "absent",
+            fired == "absent",
+            "round {round} produced neither or both markers: done={done} timeout={fired}"
+        );
+    }
+
+    // A killed child stays a zombie in the group; the probe must not count it.
+    let status = run_wrapper(
+        runner,
+        container,
+        "z1",
+        "10s",
+        &["sh", "-c", "sleep 300 & c=$!; kill -9 $c; sleep 0.3"],
+        None,
+    );
+    assert_eq!(status, 0);
+    let pgid = marker(runner, container, "/tmp/z1.pgid");
+    println!(
+        "zombie: pgid={pgid} done={}",
+        marker(runner, container, "/tmp/z1.done")
+    );
+    let scan = runner
+        .exec(
+            container,
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "pg=$1; n=0; for f in /proc/[0-9]*/stat; do r=$(cat -- \"$f\" 2>/dev/null) || continue; \
+                 s=${r##*') '}; set -- $s; [ \"$1\" = Z ] && [ \"$3\" = \"$pg\" ] && n=$((n+1)); done; \
+                 printf 'zombies=%s' \"$n\""
+                    .to_string(),
+                "sh".to_string(),
+                pgid.clone(),
+            ],
+            Duration::from_secs(10),
+        )
+        .expect("zombie scan");
+    let probe = |pg: &str| {
+        runner
+            .exec(
+                container,
+                &[
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    rpatchtrial::agent_tools::stop_probe_script().to_string(),
+                    "stop-probe".to_string(),
+                    pg.to_string(),
+                ],
+                Duration::from_secs(10),
+            )
+            .expect("probe")
+            .stdout
+            .trim()
+            .to_string()
+    };
+    let live = probe(&pgid);
+    let zombies = scan.stdout.trim().to_string();
+    println!("zombie: scan={zombies} probe={live}");
+    assert!(
+        !zombies.ends_with("=0"),
+        "the group must still hold an unreaped zombie: {zombies}"
+    );
+    assert_eq!(live, "LIVE 0", "a zombie must not be counted as alive");
+
+    // A newline in `comm` through the candidate wrapper: the current probe
+    // sees the live process, the rejected per-line parser reports zero.
+    start_wrapper_background(
+        runner,
+        container,
+        "n2",
+        "30s",
+        &[
+            "python3",
+            "-c",
+            "import ctypes,time; ctypes.CDLL(None).prctl(15, ctypes.c_char_p(b\"a\\nb\"), 0, 0, 0); time.sleep(30)",
+        ],
+    );
+    let newline_pgid = wait_for_pgid(runner, container, "n2");
+    let current = wait_until_live(&probe, &newline_pgid);
+    let legacy = legacy_probe(runner, container, &newline_pgid);
+    println!("wrapper newline: pgid={newline_pgid} current={current} legacy={legacy}");
+    assert_ne!(current, "LIVE 0", "the complete-stat parser must see it");
+    assert_ne!(
+        current, legacy,
+        "the rejected per-line parser must undercount the newline process: current={current} legacy={legacy}"
+    );
+    runner
+        .exec(
+            container,
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "kill -KILL -\"$1\"".to_string(),
+                "sh".to_string(),
+                newline_pgid.clone(),
+            ],
+            Duration::from_secs(10),
+        )
+        .expect("kill group");
+    wait_for_live_zero(&probe, &newline_pgid);
+
+    // A command that ends with 91 is ordinary feedback (row 6).
+    let status = run_wrapper(
+        runner,
+        container,
+        "n91",
+        "5s",
+        &["sh", "-c", "exit 91"],
+        None,
+    );
+    println!(
+        "row6 natural 91: status={status} done={} timeout={}",
+        marker(runner, container, "/tmp/n91.done"),
+        marker(runner, container, "/tmp/n91.timeout")
+    );
+    assert_eq!(status, 0);
+    assert_eq!(marker(runner, container, "/tmp/n91.done"), "91");
+    assert_eq!(marker(runner, container, "/tmp/n91.timeout"), "absent");
+
+    // An `.rc` path that exists but cannot be written makes the outer wrapper
+    // report 91 instead of 90.
+    let status = run_wrapper_paths(
+        runner,
+        container,
+        [
+            "/proc/w91.rc".to_string(),
+            "/tmp/w91.done".to_string(),
+            "/tmp/w91.pgid".to_string(),
+            "/tmp/w91.timeout".to_string(),
+            "/tmp/w91.state".to_string(),
+        ],
+        "5s",
+        &["echo", "ok"],
+    );
+    println!("row1 outer rc-write failure: status={status}");
+    assert_eq!(status, 91, "the outer wrapper must report 91");
+}
+
+fn wait_until_live(probe: &dyn Fn(&str) -> String, pgid: &str) -> String {
+    let mut last = String::new();
+    for _ in 0..30 {
+        last = probe(pgid);
+        if last != "LIVE 0" && last.starts_with("LIVE ") {
+            return last;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    last
 }
