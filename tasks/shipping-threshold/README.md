@@ -118,4 +118,3 @@ cargo run -- run --task tasks/shipping-threshold/task.json `
 失败与预算场景使用 `fixtures/run-config.budget3.json`、`fixtures/run-config.wallclock1.json`、`fixtures/run-config.missing-test-command.json`、`fixtures/run-config.thinking-enabled.json` 以及 `no-commit.json`、`budget-exhausted.json`、`slow.json`。隔离验收使用 `fixtures/task.probe-checks.json` 与 `isolation-first.json`/`isolation-second.json`：第一轮写标记并读回，评分侧 `PROBE` 行命中为空；第二轮以稳定 `not-found` 结束且无候选。
 
 可重判运行用 `grading.recordId` 精确重判；不可重判运行（含评分锁冲突）用运行目录的 `task.anchored.json` 与 `candidate.patch` 重新评分。恢复前必须核对 `task.json` 摘要、三个绝对锚点字段与补丁大小/摘要；命令与判定顺序见[使用说明第 10 节](../../docs/usage.md#10-rpatchtrial-runphase-02)。
-

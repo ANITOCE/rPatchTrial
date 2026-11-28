@@ -247,7 +247,7 @@ End reasons and exit codes:
 | `model-service-error` | optional | required with a candidate | grading when present, otherwise `2` |
 | `internal-error` | optional | required with a candidate | grading when present, otherwise `2` |
 
-Usage and configuration errors write no record and exit `64`; an unwritable run or grade record exits `70`. `usage.exhausted` is `requests` or `wall-clock`; an attempt whose remaining time equals the cap is budget exhaustion. Every HTTP attempt is recorded in `requests[]`: `turn` is the conversation turn, retries share the turn and the same `inputDigest`/`feedback`, and `feedback[]` is the full tool history carried by that attempt. Validation recomputes `feedbackDigest` from `tools[].output`.
+Usage and configuration errors write no record and exit `64`; an unwritable run or grade record exits `70`. `usage.exhausted` is `requests` or `wall-clock`; an attempt whose remaining time equals the cap is budget exhaustion. Every HTTP attempt is recorded in `requests[]`: `turn` is the conversation turn, retries share the turn and the same `inputDigest`/`feedback`, and `feedback[]` is the full tool history carried by that attempt. Validation recomputes `feedbackDigest` from `tools[].output`. `tools[].output` holds **the tool result text that was sent to the model**, a compact JSON object `{"ok","output","truncated","errorCode","exitCode"?}` — status travels with the payload, so a silent success and a silent failure differ in the body itself; structured facts such as `commitSha` still come from the record fields and are never parsed out of that text. `usage.wallClockMs` measures the tool loop only and stays `0` when the loop never ran.
 
 Run directory:
 
@@ -284,4 +284,3 @@ That command creates a new independent grade record without a parent reference. 
 - The execution container is removed before grading. `cleanup.verified=true` only when `docker inspect` explicitly reports it missing. `verified` and `containerRemoved` are true together; an unverified cleanup only adds a warning and never changes the end reason or grading verdict.
 - Tool timeouts are proven by the wrapper watchdog marker plus a same-user process-group probe. Only stdout `LIVE 0` counts as stopped; any read failure or live process ends the run as "stop unconfirmed".
 - Credentials only come from the environment variable named by `config.model.apiKeyEnv`; records, logs, stdout and stderr never contain the value.
-
