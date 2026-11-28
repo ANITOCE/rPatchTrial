@@ -7,7 +7,8 @@ rPatchTrial 用固定的缺陷任务和独立验收环境衡量代码 Agent 的�
 ## 当前范围
 
 - 已完成（Phase 01）：固定任务 `shipping-threshold`、`grade`/`regrade`/`task validate` 三个 CLI 入口、参考与错误候选校准、失败夹具、评分记录与重判。
-- 后续（Phase 02）：真实模型 Agent 闭环、执行容器、完整运行记录与 SWE-bench 集成。
+- 后续（Phase 02）：真实模型 Agent 闭环、执行容器与完整运行记录。
+- 更后续迭代：官方 SWE-bench 接入、额外模型服务与批量编排。
 
 ## 前置条件
 
@@ -29,6 +30,7 @@ cargo run -- grade --task $task --candidate tasks/shipping-threshold/patches/ref
 
 ## 文档
 
+- [开发指南](docs/plan/first-mvp-guide.md)：路线图、各阶段状态与验收标准（[English](docs/plan/first-mvp-guide.en.md)）。
 - [使用说明](docs/usage.md)：`grade`、`regrade`、`task validate` 的参数、退出码、错误代码与记录字段（[English](docs/usage.en.md)）。
 - [题目说明](tasks/shipping-threshold/README.md)：题面、固定输入、三项检查、参考/错误补丁与复现命令（[English](tasks/shipping-threshold/README.en.md)）。
 - [题面正文](tasks/shipping-threshold/problem.md)。
