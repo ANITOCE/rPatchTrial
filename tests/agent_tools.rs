@@ -552,7 +552,13 @@ fn markers(rc: Option<&str>, done: Option<&str>, timeout: bool, pgid: Option<&st
     }
 }
 
-type JudgementCase = (&'static str, i32, Option<MarkerState>, Option<bool>, WrapperVerdict);
+type JudgementCase = (
+    &'static str,
+    i32,
+    Option<MarkerState>,
+    Option<bool>,
+    WrapperVerdict,
+);
 
 /// T033: the eleven rows of `contracts/model-tools.md` §3.5, first match wins.
 #[test]
