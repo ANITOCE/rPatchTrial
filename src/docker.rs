@@ -885,11 +885,24 @@ impl FakeRunner {
                     })
                 }
             }
-            None => Ok(ExecOutput {
-                status: 0,
-                stdout: String::new(),
-                stderr: String::new(),
-            }),
+            None => {
+                if joined.contains("realpath -m --") {
+                    let resolved = command
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| "/workspace/repo/file".to_string());
+                    return Ok(ExecOutput {
+                        status: 0,
+                        stdout: format!("{resolved}\n"),
+                        stderr: String::new(),
+                    });
+                }
+                Ok(ExecOutput {
+                    status: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
         }
     }
 }

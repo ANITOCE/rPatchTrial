@@ -131,7 +131,7 @@ impl ToolErrorCode {
         }
     }
 
-    pub fn from_str(value: &str) -> Option<Self> {
+    pub fn lookup(value: &str) -> Option<Self> {
         [
             Self::NotFound,
             Self::NotAFile,

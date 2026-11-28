@@ -54,7 +54,8 @@ pub fn run_agent(
     let mut tools: Vec<ToolRecord> = Vec::new();
     let mut warnings = Vec::new();
     let mut turn = 1;
-    let mut end_reason = EndReason::EndedWithoutCandidate;
+    #[allow(unused_mut)]
+    let mut end_reason: EndReason;
     let mut error = None;
     let mut exhausted = None;
 
@@ -161,11 +162,7 @@ pub fn run_agent(
                                 code: fatal.code,
                                 message: fatal.message.clone(),
                             });
-                            end_reason = if fatal.stage == Stage::Internal
-                                && outcome.error_code == Some(ToolError::CommitUnconfirmed)
-                            {
-                                EndReason::InternalError
-                            } else if fatal.stage == Stage::ToolEnvironment
+                            end_reason = if fatal.stage == Stage::ToolEnvironment
                                 || outcome.interrupted == Some(Interrupted::StopUnconfirmed)
                             {
                                 EndReason::ToolEnvironmentFailure
@@ -336,7 +333,7 @@ pub fn tool_message(call_id: &str, output: &str) -> Value {
 }
 
 fn map_tool_error(code: ToolError) -> ToolErrorCode {
-    ToolErrorCode::from_str(code.as_str()).unwrap_or(ToolErrorCode::UnknownTool)
+    ToolErrorCode::lookup(code.as_str()).unwrap_or(ToolErrorCode::UnknownTool)
 }
 
 fn map_interrupt(interrupted: Interrupted) -> ToolInterrupt {

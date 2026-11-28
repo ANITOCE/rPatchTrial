@@ -188,7 +188,6 @@ pub struct ContainerToolExecutor<'a> {
     runner: &'a dyn ContainerRunner,
     container: ContainerId,
     config: ResolvedConfig,
-    baseline: String,
     seq: u64,
     last: Option<ToolObservation>,
     warnings: Vec<String>,
@@ -199,13 +198,11 @@ impl<'a> ContainerToolExecutor<'a> {
         runner: &'a dyn ContainerRunner,
         container: ContainerId,
         config: ResolvedConfig,
-        baseline: impl Into<String>,
     ) -> Self {
         Self {
             runner,
             container,
             config,
-            baseline: baseline.into(),
             seq: 0,
             last: None,
             warnings: Vec::new(),
@@ -214,18 +211,6 @@ impl<'a> ContainerToolExecutor<'a> {
 
     pub fn take_warnings(&mut self) -> Vec<String> {
         std::mem::take(&mut self.warnings)
-    }
-
-    fn step_timeout(
-        &self,
-        cap: Duration,
-        deadline: Instant,
-    ) -> std::result::Result<Duration, StepFailure> {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Err(StepFailure::Budget);
-        }
-        Ok(cap.min(remaining))
     }
 
     fn exec_step(
@@ -316,6 +301,7 @@ impl<'a> ContainerToolExecutor<'a> {
     }
 }
 
+#[allow(clippy::result_large_err)]
 fn parse_object(call: &ToolCall) -> std::result::Result<Value, ToolOutcome> {
     let value: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
     if !value.is_object() {
@@ -488,6 +474,7 @@ fn parse_markers(stdout: &str) -> Option<MarkerState> {
     })
 }
 
+#[allow(clippy::result_large_err)]
 fn string_field<'a>(input: &'a Value, name: &str) -> std::result::Result<&'a str, ToolOutcome> {
     input.get(name).and_then(Value::as_str).ok_or_else(|| {
         ToolOutcome::failure(
@@ -682,6 +669,11 @@ impl ContainerToolExecutor<'_> {
             limit,
             INNER_WRAPPER.to_string(),
         ];
+        command.push("sh".to_string());
+        command.push("-c".to_string());
+        command.push("cd \"$1\" || exit 126; shift; exec \"$@\"".to_string());
+        command.push("sh".to_string());
+        command.push(self.config.development_tests.workdir.clone());
         command.extend(self.config.development_tests.command.iter().cloned());
         let host_timeout = effective + Duration::from_secs(5);
         let output = match self.runner.exec(&self.container, &command, host_timeout) {
@@ -790,12 +782,7 @@ impl ContainerToolExecutor<'_> {
 
     fn probe_group(&self, pgid: Option<&str>, timeout: Duration) -> Option<bool> {
         let pgid = pgid?;
-        if pgid
-            .parse::<u64>()
-            .ok()
-            .filter(|value| *value > 0)
-            .is_none()
-        {
+        if pgid.parse::<u64>().ok()? == 0 {
             return None;
         }
         for attempt in 0..11 {
@@ -1088,10 +1075,10 @@ impl ContainerToolExecutor<'_> {
     fn finalize_budget_commit(&self, input: Value, pre_head: Option<String>) -> ToolOutcome {
         let mut outcome = self.budget_outcome(input);
         outcome.commit_pre_head = pre_head.clone();
-        let rollback_failed = match self.git(&["read-tree", "HEAD"], CLEANUP_TIMEOUT) {
-            Ok(output) if output.status == 0 => false,
-            _ => true,
-        };
+        let rollback_failed = !matches!(
+            self.git(&["read-tree", "HEAD"], CLEANUP_TIMEOUT),
+            Ok(output) if output.status == 0
+        );
         match self.git(&["rev-parse", "HEAD"], CLEANUP_TIMEOUT) {
             Ok(output) if output.status == 0 && is_sha(output.stdout.trim()) => {
                 let post_head = output.stdout.trim();

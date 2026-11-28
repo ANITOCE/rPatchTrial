@@ -1586,7 +1586,7 @@ fn copy_inputs(
     Ok(())
 }
 
-fn checkout_baseline(
+pub(crate) fn checkout_baseline(
     runner: &dyn ContainerRunner,
     container: &ContainerId,
     task: &TaskRecord,
