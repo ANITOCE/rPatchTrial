@@ -4,8 +4,8 @@
 use std::time::Duration;
 
 use rpatchtrial::docker::{
-    self, CleanupResult, CommandFailure, ContainerId, ContainerSpec, FakeExec, FakeFailure,
-    FakeRunner, ImageInspect, TimeoutPhase,
+    self, CleanupResult, CommandFailure, ContainerId, ContainerRunner, ContainerSpec, FakeExec,
+    FakeFailure, FakeRunner, ImageInspect, TimeoutPhase,
 };
 use rpatchtrial::error::{ErrorCode, Stage};
 use rpatchtrial::record::{
@@ -502,4 +502,116 @@ fn materials_probe_tool_error_is_never_a_pass() {
         docker::map_materials_probe_status(Some(docker::MATERIALS_PROBE_WRITABLE)),
         Ok(false)
     );
+}
+
+#[test]
+fn fake_write_file_records_bytes_and_succeeds() {
+    let runner = FakeRunner::ready();
+    runner
+        .write_file(
+            &ContainerId("c1".into()),
+            "/workspace/repo/notes.txt",
+            b"hello",
+        )
+        .expect("fake write succeeds");
+    let writes = runner.written_files();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].path, "/workspace/repo/notes.txt");
+    assert_eq!(writes[0].contents, b"hello");
+}
+
+#[test]
+fn fake_write_file_failures_map_to_stable_codes() {
+    let verify = FakeRunner::ready().with_write_failure(docker::WriteFileFailure::VerifyFailed {
+        expected: digest('a'),
+        actual: digest('b'),
+    });
+    assert!(matches!(
+        verify.write_file(&ContainerId("c1".into()), "/workspace/repo/a", b"x"),
+        Err(docker::WriteFileFailure::VerifyFailed { .. })
+    ));
+
+    let outside = FakeRunner::ready().with_write_failure(
+        docker::WriteFileFailure::PathOutsideWorkspace("escaped".to_string()),
+    );
+    assert!(matches!(
+        outside.write_file(&ContainerId("c1".into()), "/workspace/repo/a", b"x"),
+        Err(docker::WriteFileFailure::PathOutsideWorkspace(_))
+    ));
+
+    let environment = FakeRunner::ready().with_write_failure(
+        docker::WriteFileFailure::Environment("no shell".to_string()),
+    );
+    assert!(matches!(
+        environment.write_file(&ContainerId("c1".into()), "/workspace/repo/a", b"x"),
+        Err(docker::WriteFileFailure::Environment(_))
+    ));
+}
+
+#[test]
+fn write_file_exec_shape_uses_runtime_user_stdin_and_sha256sum() {
+    let args = docker::write_file_exec_args("ctr", "/workspace/repo/a.txt");
+    assert_eq!(args[0], "exec");
+    assert_eq!(args[1], "-i");
+    assert_eq!(args[2], "-u");
+    assert_eq!(args[3], docker::RUNTIME_USER);
+    assert_eq!(args[4], "ctr");
+    let joined = args.join(" ");
+    assert!(joined.contains("sha256sum"), "{joined}");
+    assert!(joined.contains("cat >"), "{joined}");
+    assert!(joined.contains("umask 022"), "{joined}");
+    assert!(!joined.contains("chown"), "{joined}");
+
+    let realpath = docker::realpath_command("/workspace/repo/a.txt").join(" ");
+    assert!(realpath.contains("realpath -m"), "{realpath}");
+    assert!(realpath.contains("/workspace/repo/a.txt"), "{realpath}");
+}
+
+#[test]
+fn cleanup_verification_requires_an_explicit_missing_answer() {
+    let removed = FakeRunner::ready();
+    assert_eq!(
+        removed.container_exists(&ContainerId("c1".into())),
+        Ok(false)
+    );
+
+    let present = FakeRunner::ready().with_container_present_after_remove();
+    assert_eq!(
+        present.container_exists(&ContainerId("c1".into())),
+        Ok(true)
+    );
+
+    let unknown = FakeRunner::failing(FakeFailure::Cleanup);
+    assert!(unknown.container_exists(&ContainerId("c1".into())).is_err());
+}
+
+#[test]
+fn once_exec_replies_are_consumed_in_order() {
+    let runner = FakeRunner::ready()
+        .with_exec(FakeExec::stdout_once("rev-parse HEAD", "old\n"))
+        .with_exec(FakeExec::stdout_once("rev-parse HEAD", "new\n"));
+    let container = ContainerId("c1".into());
+    let command = vec!["sh".into(), "-c".into(), "git rev-parse HEAD".into()];
+    assert_eq!(
+        runner
+            .exec(&container, &command, Duration::from_secs(1))
+            .unwrap()
+            .stdout,
+        "old\n"
+    );
+    assert_eq!(
+        runner
+            .exec(&container, &command, Duration::from_secs(1))
+            .unwrap()
+            .stdout,
+        "new\n"
+    );
+    assert_eq!(
+        runner
+            .exec(&container, &command, Duration::from_secs(1))
+            .unwrap()
+            .stdout,
+        ""
+    );
+    assert_eq!(runner.exec_commands().len(), 3);
 }
