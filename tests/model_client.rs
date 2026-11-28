@@ -203,6 +203,8 @@ fn malformed_response_is_model_response() {
         b"not json".as_slice(),
         b"{}".as_slice(),
         br#"{"choices":[]}"#,
+        br#"{"choices":[{"message":{"tool_calls":{}}}]}"#,
+        br#"{"choices":[{"message":{"tool_calls":"none"}}]}"#,
         br#"{"choices":[{"message":null}]}"#,
         br#"{"choices":[{"message":{"tool_calls":[{"id":"a","function":{"name":"run_tests","arguments":17}}]}}]}"#,
         br#"{"choices":[{"message":{"tool_calls":[{"id":"a","function":{"name":"run_tests"}}]}}]}"#,

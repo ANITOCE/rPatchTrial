@@ -305,6 +305,84 @@ fn tool_results_carry_their_status_into_the_request_body() {
 }
 
 #[test]
+fn a_successful_commit_sends_its_sha_to_the_model() {
+    let bodies = Rc::new(RefCell::new(Vec::new()));
+    let mut client = RecordingClient {
+        inner: scripted(json!([
+            {"respond": {"toolCalls": [{"name": "commit", "arguments": {"message": "m", "paths": ["shipping.py"]}}]}},
+            {"respond": {"content": "done"}}
+        ])),
+        bodies: bodies.clone(),
+    };
+    let sha = "cccccccccccccccccccccccccccccccccccccccc";
+    let mut committed = commit_success(sha);
+    // The free-form text is cut by the output limit; the structured SHA must
+    // survive, because the next turn has to see the commit fact.
+    committed.output = "truncated".to_string();
+    committed.truncated = true;
+    let mut tools = FakeTools::new(vec![committed]);
+    let outcome = run_agent(
+        &mut client,
+        &mut tools,
+        &config(10, 2),
+        messages(),
+        limits(10, 2),
+    );
+    assert_eq!(outcome.tools.len(), 1);
+    let recorded = bodies.borrow();
+    let body: Value = serde_json::from_slice(&recorded[1]).expect("body");
+    let tool_message = body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| message["role"] == json!("tool"))
+        .expect("tool message");
+    let content: Value = serde_json::from_str(
+        tool_message["content"]
+            .as_str()
+            .expect("the tool result is a JSON string"),
+    )
+    .expect("tool result");
+    assert_eq!(content["ok"], json!(true));
+    assert_eq!(content["commitSha"], json!(sha));
+    assert_eq!(content["truncated"], json!(true));
+}
+
+#[test]
+fn a_scripted_stand_in_burns_the_wall_clock_instead_of_answer_instantly() {
+    // Two 3 s responses under a 1 s per-request cap and an 1.8 s wall clock:
+    // the second attempt is clamped by the remaining budget and must stop the
+    // run instead of letting a third request through.
+    let mut client = scripted(json!([
+        {"respond": {"delayMs": 3000, "content": "late"}},
+        {"respond": {"delayMs": 3000, "content": "late"}},
+        {"respond": {"content": "instant"}}
+    ]));
+    let cfg = config(10, 2);
+    let mut tools = FakeTools::new(Vec::new());
+    let limits = AgentLimits {
+        deadline: Instant::now() + Duration::from_millis(1800),
+        max_requests: 10,
+        max_retries: 2,
+        request_timeout: Duration::from_millis(1000),
+    };
+    let outcome = run_agent(&mut client, &mut tools, &cfg, messages(), limits);
+    assert_eq!(
+        outcome.requests.len(),
+        2,
+        "a third attempt must not be sent: {:?}",
+        outcome
+            .requests
+            .iter()
+            .map(|request| (request.status, request.budget_clamped))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(outcome.end_reason, EndReason::BudgetExhausted);
+    assert_eq!(outcome.exhausted, Some(Exhausted::WallClock));
+    assert!(outcome.requests.last().expect("requests").budget_clamped);
+}
+
+#[test]
 fn request_budget_exhaustion_stops_before_another_attempt() {
     let mut client = scripted(json!([
         {"respond": {"toolCalls": [{"name": "read_file", "arguments": {"path": "a"}}]}},

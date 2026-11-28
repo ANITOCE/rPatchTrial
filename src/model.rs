@@ -265,37 +265,51 @@ pub fn parse_chat_response(bytes: &[u8]) -> std::result::Result<ModelResponse, M
         .and_then(Value::as_str)
         .map(str::to_string);
     let mut tool_calls = Vec::new();
-    if let Some(calls) = message.get("tool_calls").and_then(Value::as_array) {
-        for call in calls {
-            let id = call.get("id").and_then(Value::as_str).unwrap_or_default();
-            let function = call.get("function").cloned().unwrap_or(Value::Null);
-            let name = function
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if id.is_empty() || name.is_empty() {
-                return Err(ModelFailure {
-                    kind: FailureKind::Http,
-                    http_status: None,
-                    code: ErrorCode::ModelResponse,
-                    message: "tool call is missing id or function.name".to_string(),
+    match message.get("tool_calls") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(calls)) => {
+            for call in calls {
+                let id = call.get("id").and_then(Value::as_str).unwrap_or_default();
+                let function = call.get("function").cloned().unwrap_or(Value::Null);
+                let name = function
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if id.is_empty() || name.is_empty() {
+                    return Err(ModelFailure {
+                        kind: FailureKind::Http,
+                        http_status: None,
+                        code: ErrorCode::ModelResponse,
+                        message: "tool call is missing id or function.name".to_string(),
+                    });
+                }
+                // A stand-in for "no arguments" would turn a malformed call into
+                // a valid no-argument tool call, so a non-string is a protocol
+                // error.
+                let Some(arguments) = function.get("arguments").and_then(Value::as_str) else {
+                    return Err(ModelFailure {
+                        kind: FailureKind::Http,
+                        http_status: None,
+                        code: ErrorCode::ModelResponse,
+                        message: format!("tool call {id} has no string function.arguments"),
+                    });
+                };
+                tool_calls.push(ToolCall {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    arguments: arguments.to_string(),
                 });
             }
-            // A stand-in for "no arguments" would turn a malformed call into a
-            // valid no-argument tool call, so a non-string is a protocol error.
-            let Some(arguments) = function.get("arguments").and_then(Value::as_str) else {
-                return Err(ModelFailure {
-                    kind: FailureKind::Http,
-                    http_status: None,
-                    code: ErrorCode::ModelResponse,
-                    message: format!("tool call {id} has no string function.arguments"),
-                });
-            };
-            tool_calls.push(ToolCall {
-                id: id.to_string(),
-                name: name.to_string(),
-                arguments: arguments.to_string(),
-            });
+        }
+        // An object or scalar here is a protocol error: treating it as "no
+        // calls" would end the run as if the model had finished.
+        Some(_) => {
+            return Err(ModelFailure {
+                kind: FailureKind::Http,
+                http_status: None,
+                code: ErrorCode::ModelResponse,
+                message: "message.tool_calls must be an array".to_string(),
+            })
         }
     }
     let finish_reason = value
@@ -538,7 +552,9 @@ impl ModelClient for ScriptedModel {
             let delay = Duration::from_millis(delay);
             if delay > timeout {
                 // Behave like the real client: an attempt that cannot finish
-                // inside the caller's deadline is a retryable timeout.
+                // inside the caller's deadline burns that deadline and then
+                // reports a retryable timeout.
+                std::thread::sleep(timeout);
                 return Attempt::Err(ModelFailure {
                     kind: FailureKind::Timeout,
                     http_status: None,

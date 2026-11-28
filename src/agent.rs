@@ -349,6 +349,11 @@ pub fn tool_result_text(outcome: &ToolOutcome) -> String {
     if let Some(exit_code) = outcome.exit_code {
         result["exitCode"] = json!(exit_code);
     }
+    // The structured SHA stays outside the truncation limit, so the model sees
+    // the commit fact even when the free-form text was cut.
+    if let Some(commit_sha) = &outcome.commit_sha {
+        result["commitSha"] = json!(commit_sha);
+    }
     serde_json::to_string(&result).unwrap_or_default()
 }
 
