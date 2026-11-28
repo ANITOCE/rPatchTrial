@@ -247,7 +247,7 @@ rpatchtrial run --task <task.json> --config <run-config.json>
 | `model-service-error` | 可有 | 有候选时必有 | 有候选按评分，否则 `2` |
 | `internal-error` | 可有 | 有候选时必有 | 有候选按评分，否则 `2` |
 
-始终不写记录的用法/配置错误退出 `64`；运行记录或评分记录无法写入退出 `70`。预算耗尽时 `usage.exhausted` 为 `requests` 或 `wall-clock`；到达截止的等值尝试按预算耗尽处理。同一记录的每个 HTTP 尝试都写入 `requests[]`：`turn` 是对话轮次，重试与原尝试同轮次且 `inputDigest`/`feedback` 相同；`feedback[]` 是该次发送消息历史中的全部工具结果，校验时按 `tools[].output` 重算 `feedbackDigest`。`tools[].output` 保存**发给模型的工具结果原文**，它是一个紧凑 JSON 对象 `{"ok","output","truncated","errorCode","exitCode"?}`——状态随正文一起回传，因此"静默成功"与"静默失败"在正文层即可区分；`commitSha` 等结构化事实仍取工具记录字段，不从该文本解析。`usage.wallClockMs` 只计工具循环，未进入循环为 `0`。
+始终不写记录的用法/配置错误退出 `64`；运行记录或评分记录无法写入退出 `70`。预算耗尽时 `usage.exhausted` 为 `requests` 或 `wall-clock`；到达截止的等值尝试按预算耗尽处理。同一记录的每个 HTTP 尝试都写入 `requests[]`：`turn` 是对话轮次，重试与原尝试同轮次且 `inputDigest`/`feedback` 相同；`feedback[]` 是该次发送消息历史中的全部工具结果，校验时按 `tools[].output` 重算 `feedbackDigest`。`tools[].output` 保存**发给模型的工具结果原文**，它是一个紧凑 JSON 对象 `{"ok","output","truncated","errorCode","exitCode"?,"commitSha"?}`（`commitSha` 只在成功提交时出现，且不受输出上限影响）——状态随正文一起回传，因此"静默成功"与"静默失败"在正文层即可区分；`commitSha` 等结构化事实仍取工具记录字段，不从该文本解析。`usage.wallClockMs` 只计工具循环，未进入循环为 `0`。
 
 运行目录：
 
