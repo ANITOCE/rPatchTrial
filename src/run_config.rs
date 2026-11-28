@@ -165,13 +165,20 @@ fn validate_api_key_env(value: &str) -> Result<()> {
 }
 
 fn validate_workdir(value: &str) -> Result<()> {
-    let valid = value == "/workspace"
-        || value
-            .strip_prefix("/workspace/")
-            .is_some_and(|rest| !rest.is_empty() && !rest.chars().any(char::is_whitespace));
-    if !valid || value.contains('\\') {
+    let Some(rest) = value.strip_prefix("/workspace/") else {
         return Err(schema_error(format!(
             "workdir {value:?} must be an absolute path below /workspace"
+        )));
+    };
+    let segments_ok = rest.split('/').all(|segment| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && !segment.chars().any(char::is_whitespace)
+    });
+    if !segments_ok || value.contains('\\') {
+        return Err(schema_error(format!(
+            "workdir {value:?} must be an absolute path below /workspace without . or .. segments"
         )));
     }
     Ok(())

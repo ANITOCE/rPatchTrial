@@ -105,7 +105,19 @@ fn base_url_rejects_non_http_and_userinfo() {
 
 #[test]
 fn workdir_must_stay_below_workspace() {
-    for workdir in ["/tmp", "/workspace2", "workspace/repo", "/"] {
+    for workdir in [
+        "/tmp",
+        "/workspace2",
+        "workspace/repo",
+        "/",
+        "/workspace/../etc",
+        "/workspace/repo/..",
+        "/workspace/repo/../../etc",
+        "/workspace/./repo",
+        "/workspace//repo",
+        "/workspace/repo/",
+        "/workspace",
+    ] {
         let mut config = minimal();
         config["developmentTests"]["workdir"] = json!(workdir);
         assert_schema_error(&config, "workdir");
