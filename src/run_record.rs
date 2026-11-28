@@ -1403,7 +1403,11 @@ fn validate_artifacts(record: &RunRecord) -> std::result::Result<(), RecordViola
     Ok(())
 }
 
-fn canonical_feedback_digest(tools: &[ToolRecord], feedback: &[FeedbackItem]) -> Option<String> {
+/// Rebuilds the canonical feedback digest from recorded tools.
+pub fn canonical_feedback_digest(
+    tools: &[ToolRecord],
+    feedback: &[FeedbackItem],
+) -> Option<String> {
     let mut lines = Vec::with_capacity(feedback.len());
     for item in feedback {
         let tool = tools.iter().find(|tool| tool.seq == item.tool_seq)?;
