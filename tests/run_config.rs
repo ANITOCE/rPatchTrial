@@ -111,9 +111,8 @@ fn workdir_must_stay_below_workspace() {
         "workspace/repo",
         "/",
         "/workspace/../etc",
-        "/workspace/repo/..",
+        "/workspace/repo/../..",
         "/workspace/repo/../../etc",
-        "/workspace/./repo",
         "/workspace/../workspace/repo",
         "/workspace/rep o",
         "/workspace/repo\\sub",
@@ -124,12 +123,15 @@ fn workdir_must_stay_below_workspace() {
     }
 
     // The approved schema pattern `^/workspace(/[^\s]*)?$` accepts the root,
-    // a trailing separator and repeated separators, and so must the parser.
+    // a trailing separator, repeated separators, `.` segments and `..` segments
+    // that stay inside the workspace, and so must the parser.
     for workdir in [
         "/workspace",
         "/workspace/",
         "/workspace/repo/",
         "/workspace//repo",
+        "/workspace/./repo",
+        "/workspace/repo/../repo",
     ] {
         let mut config = minimal();
         config["developmentTests"]["workdir"] = json!(workdir);

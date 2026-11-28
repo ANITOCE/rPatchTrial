@@ -301,6 +301,13 @@ impl<'a> ContainerToolExecutor<'a> {
     }
 }
 
+fn recorded_input(call: &ToolCall) -> Value {
+    match serde_json::from_str::<Value>(&call.arguments) {
+        Ok(value @ Value::Object(_)) => value,
+        _ => json!({ "raw": call.arguments }),
+    }
+}
+
 #[allow(clippy::result_large_err)]
 fn parse_object(call: &ToolCall) -> std::result::Result<Value, ToolOutcome> {
     let value: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
@@ -607,7 +614,13 @@ fn parse_markers(stdout: &str) -> Option<MarkerState> {
         } else if let Some(value) = line.strip_prefix("done:") {
             done = marker_value(value);
         } else if let Some(value) = line.strip_prefix("timeout:") {
-            timeout = value.trim() == "1";
+            // A marker line without a usable value means the arbitration could
+            // not be read; guessing "no timer" would report a normal finish.
+            timeout = match value.trim() {
+                "1" => true,
+                "0" => false,
+                _ => return None,
+            };
         } else if let Some(value) = line.strip_prefix("pgid:") {
             pgid = marker_value(value).filter(|value| !value.is_empty());
         }
@@ -729,6 +742,15 @@ impl ContainerToolExecutor<'_> {
                 input.clone(),
                 format!("wrote {} bytes to {}", content.len(), path),
             ),
+            // The remaining wall clock, not the tool timeout, ended the write.
+            Err(WriteFileFailure::TimedOut) => {
+                let failure = if remaining <= cap {
+                    StepFailure::Budget
+                } else {
+                    StepFailure::Stop
+                };
+                self.step_outcome(input.clone(), failure)
+            }
             Err(WriteFileFailure::PathOutsideWorkspace(message)) => {
                 ToolOutcome::failure(input.clone(), ToolError::PathOutsideWorkspace, message)
             }
@@ -944,7 +966,9 @@ impl ContainerToolExecutor<'_> {
             ];
             match self.runner.exec(&self.container, &command, remaining) {
                 Ok(output) if output.status == 0 => {
-                    let stdout = output.stdout.trim();
+                    // Only the exact probe line confirms a stopped group; a
+                    // decorated line could come from anything else in the log.
+                    let stdout = output.stdout.strip_suffix('\n').unwrap_or(&output.stdout);
                     if stdout == "LIVE 0" {
                         return Some(true);
                     }
@@ -1278,9 +1302,10 @@ impl ToolExecutor for ContainerToolExecutor<'_> {
         self.seq += 1;
         let limit = self.config.limits.max_tool_output_bytes as usize;
         let Some(allowed) = allowed_arguments(&call.name) else {
-            let input: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+            // `tools[].input` is typed as an object by the record schema even
+            // when the model sent an array or a bare string.
             let outcome = ToolOutcome::failure(
-                input,
+                recorded_input(call),
                 ToolError::UnknownTool,
                 format!("unknown tool {:?}", call.name),
             );

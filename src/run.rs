@@ -18,8 +18,8 @@ use crate::record::{self, TaskSnapshot};
 use crate::run_config::{self, ResolvedConfig};
 use crate::run_record::{
     self, AbsentReason, Artifacts, CandidateRecord, CleanupFacts, CommitRecord, EndReason,
-    EnvironmentRecord, GradingBinding, GradingOutcome, RunCheck, RunError, RunRecord,
-    RunTaskSource, RunTiming, Submission, Usage,
+    EnvironmentRecord, Exhausted, GradingBinding, GradingOutcome, RunCheck, RunError, RunRecord,
+    RunTaskSource, RunTiming, Submission, ToolInterrupt, ToolRecord, Usage,
 };
 use crate::task::{self, LoadedTask, TaskRecord};
 
@@ -74,19 +74,6 @@ pub fn run(request: &RunRequest, runner: &dyn ContainerRunner) -> Result<RunOutc
     // happen before any record can be written.
     if request.model_script.is_some() {
         permissive.use_scripted_model();
-    }
-    if request.model_script.is_none() {
-        let key = std::env::var(&permissive.model.api_key_env).unwrap_or_default();
-        if key.is_empty() {
-            return Err(StageError::new(
-                Stage::AgentInput,
-                ErrorCode::RunConfigSchema,
-                format!(
-                    "the model credential environment variable {:?} is not set",
-                    permissive.model.api_key_env
-                ),
-            ));
-        }
     }
     if let Some(script) = &request.model_script {
         let bytes = fs::read(script).map_err(|error| {
@@ -196,10 +183,18 @@ pub fn run(request: &RunRequest, runner: &dyn ContainerRunner) -> Result<RunOutc
         None => {
             let key = std::env::var(&config.model.api_key_env).unwrap_or_default();
             if key.is_empty() {
+                // CLI contract order: the run root is locked and the task is
+                // validated before the credential is inspected, so this usage
+                // error must not leave a half-built record directory behind.
+                drop(_run_lock);
+                let _ = fs::remove_dir_all(&run_dir);
                 return Err(StageError::new(
                     Stage::AgentInput,
                     ErrorCode::RunConfigSchema,
-                    "the model credential environment variable is not set",
+                    format!(
+                        "the model credential environment variable {:?} is not set",
+                        config.model.api_key_env
+                    ),
                 ));
             }
             Box::new(DeepSeekClient::new(&config.model.base_url, key))
@@ -386,39 +381,31 @@ pub fn run(request: &RunRequest, runner: &dyn ContainerRunner) -> Result<RunOutc
                         // cleanup and the record are still produced.
                         submission.commit = None;
                         submission.absent_reason = Some(AbsentReason::NoCommit);
-                        end_reason = EndReason::InternalError;
-                        exhausted = None;
-                        error = Some(RunError {
-                            stage: Stage::Internal,
-                            code: Some(ErrorCode::Internal),
-                            message: format!(
-                                "cannot write the candidate patch: {}",
+                        note_candidate_failure(
+                            &mut end_reason,
+                            &mut error,
+                            &mut exhausted,
+                            &mut warnings,
+                            &outcome.tools,
+                            format!(
+                                "candidate patch could not be written: {}",
                                 write_error.message
                             ),
-                        });
-                        warnings.push("candidate patch could not be written".to_string());
+                        );
                     }
                 }
             }
             Err(failure) => {
                 submission.commit = None;
                 submission.absent_reason = Some(AbsentReason::NoCommit);
-                end_reason = EndReason::InternalError;
-                // `internal-error` cannot carry a budget marker, so the earlier
-                // exhaustion is reported as a warning instead.
-                if exhausted.is_some() {
-                    warnings.push(
-                        "the wall-clock budget was exhausted before the candidate failed"
-                            .to_string(),
-                    );
-                }
-                exhausted = None;
-                error = Some(RunError {
-                    stage: Stage::Internal,
-                    code: Some(ErrorCode::Internal),
-                    message: format!("cannot extract the candidate patch: {failure:?}"),
-                });
-                warnings.push("candidate patch could not be extracted".to_string());
+                note_candidate_failure(
+                    &mut end_reason,
+                    &mut error,
+                    &mut exhausted,
+                    &mut warnings,
+                    &outcome.tools,
+                    format!("candidate patch could not be extracted: {failure:?}"),
+                );
             }
         }
     } else if end_reason == EndReason::Submitted {
@@ -501,6 +488,46 @@ pub fn run(request: &RunRequest, runner: &dyn ContainerRunner) -> Result<RunOutc
         outcome.record.exit_code()
     };
     Ok(outcome)
+}
+
+/// Records a candidate-freeze failure without discarding a stronger terminal
+/// classification: an interrupted tool pins the end reason (invariant 18), so
+/// overriding it here would make the whole record unverifiable.
+fn note_candidate_failure(
+    end_reason: &mut EndReason,
+    error: &mut Option<RunError>,
+    exhausted: &mut Option<Exhausted>,
+    warnings: &mut Vec<String>,
+    tools: &[ToolRecord],
+    message: String,
+) {
+    let interrupted_budget = tools
+        .iter()
+        .any(|tool| tool.interrupted == Some(ToolInterrupt::BudgetTimeout));
+    let terminal = matches!(
+        end_reason,
+        EndReason::InternalError | EndReason::ToolEnvironmentFailure | EndReason::ModelServiceError
+    ) || (*end_reason == EndReason::BudgetExhausted && interrupted_budget);
+    if terminal {
+        warnings.push(message);
+        return;
+    }
+    *end_reason = EndReason::InternalError;
+    if let Some(marker) = exhausted.take() {
+        let name = match marker {
+            Exhausted::WallClock => "wall-clock",
+            Exhausted::Requests => "model request",
+        };
+        warnings.push(format!(
+            "the {name} budget was exhausted before the candidate was frozen"
+        ));
+    }
+    warnings.push(message.clone());
+    *error = Some(RunError {
+        stage: Stage::Internal,
+        code: Some(ErrorCode::Internal),
+        message,
+    });
 }
 
 fn fail_before_container(

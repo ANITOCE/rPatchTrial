@@ -642,6 +642,80 @@ fn a_candidate_patch_write_failure_cleans_up_and_records() {
 }
 
 #[test]
+fn an_unconfirmed_stop_after_a_commit_keeps_its_terminal_classification() {
+    // The interrupted tool pins `tool-environment-failure`; a failing candidate
+    // freeze must add a warning instead of rewriting the end reason, or the
+    // whole record (including the confirmed commit and cleanup evidence) would
+    // be rejected.
+    let temp = TempDir::new().unwrap();
+    let script = temp.path().join("commit-then-unconfirmed.json");
+    fs::write(
+        &script,
+        serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 1,
+            "steps": [
+                {"respond": {"toolCalls": [{"name": "read_file", "arguments": {"path": "problem.md"}}]}},
+                {"respond": {"toolCalls": [{"name": "write_file", "arguments": {"path": "shipping.py", "content": "x = 1\n"}}]}},
+                {"respond": {"toolCalls": [{"name": "commit", "arguments": {"message": "m", "paths": ["shipping.py"]}}]}},
+                {"respond": {"toolCalls": [{"name": "run_tests", "arguments": {}}]}},
+                {"respond": {"content": "done"}}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let mut runner = base_runner(Some(POST));
+    runner
+        .exec_script
+        .retain(|reply| reply.contains != "stop-probe" && reply.contains != "diff --full-index");
+    runner
+        .exec_script
+        .insert(0, FakeExec::stdout("stop-probe", "LIVE 2\n"));
+    runner
+        .exec_script
+        .insert(0, FakeExec::status("diff --full-index", 128));
+    let outcome = run(
+        &RunRequest {
+            task_file: path(TASK),
+            config_file: path(CONFIG),
+            records_dir: temp.path().to_path_buf(),
+            model_script: Some(script),
+        },
+        &runner,
+    )
+    .expect("the combination still writes a record");
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(
+        outcome.record.end_reason,
+        EndReason::ToolEnvironmentFailure,
+        "the interrupted tool must keep its end reason"
+    );
+    assert_eq!(
+        outcome.record.error.as_ref().map(|error| error.stage),
+        Some(Stage::ToolEnvironment)
+    );
+    assert_eq!(outcome.record.usage.exhausted, None);
+    assert_eq!(
+        outcome.record.submission.commits.len(),
+        1,
+        "the confirmed commit stays factual: {:?}",
+        outcome.record.submission
+    );
+    assert_eq!(
+        outcome.record.submission.absent_reason,
+        Some(AbsentReason::NoCommit)
+    );
+    assert!(outcome.record.candidate.is_none());
+    assert!(outcome
+        .record
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("candidate patch could not be extracted")));
+    assert!(outcome.record.cleanup.attempted && outcome.record.cleanup.verified);
+    assert_verifiable(&outcome.record, &outcome.record_dir);
+}
+
+#[test]
 fn a_readiness_failure_records_no_tool_loop_time() {
     let temp = TempDir::new().unwrap();
     let runner = FakeRunner::failing(FakeFailure::Readiness).with_image(task_image());

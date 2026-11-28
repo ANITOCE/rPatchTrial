@@ -702,6 +702,43 @@ fn replay_wrapper_boundaries_round2(runner: &DockerCli, container: &ContainerId)
         .expect("kill group");
     wait_for_live_zero(&probe, &newline_pgid);
 
+    // The same newline `comm` in a **single-member** group (no wrapper): both
+    // parsers can be compared on one process, so the count is exactly 1 vs 0.
+    let bare = runner
+        .exec(
+            container,
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "setsid python3 -c 'import ctypes,time; ctypes.CDLL(None).prctl(15, ctypes.c_char_p(b\"a\\nb\"), 0, 0, 0); time.sleep(30)' >/dev/null 2>&1 & echo $!"
+                    .to_string(),
+            ],
+            Duration::from_secs(10),
+        )
+        .expect("bare session leader");
+    let bare_pgid = bare.stdout.trim().to_string();
+    let current = wait_until_live(&probe, &bare_pgid);
+    let legacy = legacy_probe(runner, container, &bare_pgid);
+    println!("single-member newline: pgid={bare_pgid} current={current} legacy={legacy}");
+    assert_eq!(legacy, "LIVE 0", "the rejected parser must miss it");
+    // The scan also sees the probing shell itself, which shares no group, so a
+    // single member reads as exactly one.
+    assert_eq!(current, "LIVE 1", "the complete-stat parser must see it");
+    runner
+        .exec(
+            container,
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "kill -KILL -\"$1\"".to_string(),
+                "sh".to_string(),
+                bare_pgid.clone(),
+            ],
+            Duration::from_secs(10),
+        )
+        .expect("kill group");
+    wait_for_live_zero(&probe, &bare_pgid);
+
     // A command that ends with 91 is ordinary feedback (row 6).
     let status = run_wrapper(
         runner,

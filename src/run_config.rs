@@ -165,22 +165,39 @@ fn validate_api_key_env(value: &str) -> Result<()> {
 }
 
 fn validate_workdir(value: &str) -> Result<()> {
-    // `/workspace`, `/workspace/`, `/workspace/repo/` and repeated separators
-    // all resolve to a directory below the workspace, so they stay valid; only
-    // `.`/`..` and whitespace can move the path out of it.
-    let below_root = value == "/workspace"
-        || value.strip_prefix("/workspace/").is_some_and(|rest| {
-            !rest.contains('\\')
-                && rest.split('/').all(|segment| {
-                    (segment.is_empty() || !segment.chars().any(char::is_whitespace))
-                        && segment != "."
-                        && segment != ".."
-                })
-        });
-    if !below_root {
+    // `/workspace`, `/workspace/`, `/workspace/repo/`, repeated separators and
+    // `.` segments all resolve to a directory below the workspace, so they stay
+    // valid; only a path that climbs out of `/workspace` or contains whitespace
+    // or a backslash is rejected.
+    if value.contains('\\') || value.chars().any(char::is_whitespace) {
         return Err(schema_error(format!(
-            "workdir {value:?} must be an absolute path below /workspace without . or .. segments"
+            "workdir {value:?} must stay at or below /workspace"
         )));
+    }
+    let Some(rest) = value.strip_prefix("/workspace") else {
+        return Err(schema_error(format!(
+            "workdir {value:?} must stay at or below /workspace"
+        )));
+    };
+    if !(rest.is_empty() || rest.starts_with('/')) {
+        return Err(schema_error(format!(
+            "workdir {value:?} must stay at or below /workspace"
+        )));
+    }
+    let mut depth = 0usize;
+    for segment in rest.split('/').filter(|segment| !segment.is_empty()) {
+        match segment {
+            "." => {}
+            ".." => {
+                if depth == 0 {
+                    return Err(schema_error(format!(
+                        "workdir {value:?} must stay at or below /workspace"
+                    )));
+                }
+                depth -= 1;
+            }
+            _ => depth += 1,
+        }
     }
     Ok(())
 }

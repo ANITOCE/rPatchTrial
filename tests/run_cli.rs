@@ -108,6 +108,40 @@ fn missing_credential_exits_64_without_creating_a_record() {
 }
 
 #[test]
+fn the_run_root_lock_is_reported_before_a_missing_credential() {
+    // CLI §2 checks the run root (3) before the credential (6), so a lock
+    // conflict must produce its record even when the key is also missing.
+    let temp = TempDir::new().unwrap();
+    let records = temp.path().join("runs");
+    fs::create_dir_all(&records).unwrap();
+    fs::write(records.join(".run.lock"), "pid=1\n").unwrap();
+    let config = write_config(&temp, "https://api.deepseek.com", "RPT_UNSET_KEY_XYZ");
+    std::env::remove_var("RPT_UNSET_KEY_XYZ");
+    let output = cli(
+        &[
+            "run",
+            "--task",
+            path("tasks/shipping-threshold/task.json").to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--records-dir",
+            records.to_str().unwrap(),
+        ],
+        &FakeRunner::ready(),
+    );
+    assert_eq!(output.exit_code, 2, "{}", output.stderr);
+    let run_dir = fs::read_dir(&records)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| entry.path().join("run.json").is_file())
+        .expect("the lock conflict must write a record");
+    let record: Value =
+        serde_json::from_slice(&fs::read(run_dir.path().join("run.json")).unwrap()).unwrap();
+    assert_eq!(record["endReason"], "input-failure");
+    assert_eq!(record["error"]["code"], "record-lock-conflict");
+}
+
+#[test]
 fn thinking_mode_is_rejected_as_usage_error() {
     let temp = TempDir::new().unwrap();
     let records = temp.path().join("runs");

@@ -363,6 +363,8 @@ pub enum WriteFileFailure {
     VerifyFailed { expected: String, actual: String },
     /// The write command itself could not run.
     Environment(String),
+    /// The write did not finish inside the deadline the caller allowed.
+    TimedOut,
 }
 
 /// One recorded `write_file` request.
@@ -1510,17 +1512,16 @@ impl ContainerRunner for DockerCli {
         let deadline = Instant::now() + timeout;
         let first = deadline.saturating_duration_since(Instant::now());
         if first.is_zero() {
-            return Err(WriteFileFailure::Environment(
-                "the write deadline had already expired".to_string(),
-            ));
+            return Err(WriteFileFailure::TimedOut);
         }
         let resolved = self
             .run_raw(&self.exec_args(container, &realpath_command(path)), first)
-            .map_err(|failure| {
-                WriteFileFailure::Environment(format!(
+            .map_err(|failure| match failure {
+                CommandFailure::TimedOut => WriteFileFailure::TimedOut,
+                failure => WriteFileFailure::Environment(format!(
                     "realpath failed: {}",
                     describe_failure(&failure)
-                ))
+                )),
             })?;
         let resolved_path = String::from_utf8_lossy(&resolved.stdout).trim().to_string();
         if resolved.status != Some(0) || !resolved_path.starts_with("/workspace/repo/") {
@@ -1532,17 +1533,16 @@ impl ContainerRunner for DockerCli {
         let args = write_file_exec_args(&container.0, path);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(WriteFileFailure::Environment(
-                "the write deadline expired after the path check".to_string(),
-            ));
+            return Err(WriteFileFailure::TimedOut);
         }
         let raw = self
             .run_raw_with_stdin(&args, contents, remaining)
-            .map_err(|failure| {
-                WriteFileFailure::Environment(format!(
+            .map_err(|failure| match failure {
+                CommandFailure::TimedOut => WriteFileFailure::TimedOut,
+                failure => WriteFileFailure::Environment(format!(
                     "write failed: {}",
                     describe_failure(&failure)
-                ))
+                )),
             })?;
         if raw.status != Some(0) {
             return Err(WriteFileFailure::Environment(format!(

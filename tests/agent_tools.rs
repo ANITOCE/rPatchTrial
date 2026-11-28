@@ -525,6 +525,25 @@ fn unknown_tools_and_bad_arguments_are_stable_feedback() {
 }
 
 #[test]
+fn a_recorded_tool_input_is_always_a_json_object() {
+    // `contracts/run-record.schema.json` types `tools[].input` as an object, so
+    // arguments the model sent as an array must be wrapped before they are
+    // recorded.
+    let runner = FakeRunner::ready();
+    let mut tools = executor(&runner, config(100, 1000, 30));
+    let mut array = call("shell", json!([1, 2]));
+    array.arguments = "[1, 2]".to_string();
+    let outcome = tools.execute(&array, deadline());
+    assert_eq!(outcome.error_code, Some(ToolError::UnknownTool));
+    assert!(
+        outcome.input.is_object(),
+        "recorded input must stay an object: {:?}",
+        outcome.input
+    );
+    assert_eq!(outcome.input["raw"], "[1, 2]");
+}
+
+#[test]
 fn observations_feed_scripted_matches() {
     let runner = FakeRunner::ready()
         .with_exec(FakeExec::stdout("realpath", "/workspace/repo/a.txt\n"))
@@ -801,13 +820,108 @@ fn a_docker_exec_failure_is_stop_unconfirmed_not_an_environment_error() {
 
 /// Drives the real entry point with scripted markers and a scripted probe.
 fn run_tests_with(markers: &str, probe: &str) -> rpatchtrial::agent_tools::ToolOutcome {
+    run_tests_with_probe(markers, FakeExec::stdout("stop-probe", probe))
+}
+
+fn run_tests_with_probe(markers: &str, probe: FakeExec) -> rpatchtrial::agent_tools::ToolOutcome {
     let runner = FakeRunner::ready()
         .with_exec(FakeExec::success("for c in"))
         .with_exec(FakeExec::stdout("runcmd", ""))
         .with_exec(FakeExec::stdout_once("rc:", markers))
-        .with_exec(FakeExec::stdout("stop-probe", probe));
+        .with_exec(probe);
     let mut tools = executor(&runner, config(1000, 1000, 30));
     tools.execute(&call("run_tests", json!({})), deadline())
+}
+
+#[test]
+fn only_an_exact_probe_line_confirms_that_the_group_stopped() {
+    // The probe contract is "stdout is exactly `LIVE 0` (a trailing newline is
+    // allowed)"; decorated or unreadable results mean the group is unknown.
+    let clean = run_tests_with("rc:1:0\ndone:1:0\ntimeout:0\npgid:1:42\n", "LIVE 0\n");
+    assert!(
+        clean.ok,
+        "the exact probe line confirms the stop: {clean:?}"
+    );
+    assert_eq!(clean.interrupted, None);
+    let bare = run_tests_with("rc:1:0\ndone:1:0\ntimeout:0\npgid:1:42\n", "LIVE 0");
+    assert!(
+        bare.ok,
+        "a missing trailing newline is still exact: {bare:?}"
+    );
+    for (name, probe) in [
+        (
+            "leading whitespace",
+            FakeExec::stdout("stop-probe", " LIVE 0\n"),
+        ),
+        (
+            "decorated line",
+            FakeExec::stdout("stop-probe", "[1] LIVE 0\n"),
+        ),
+        ("probe read failure", FakeExec::status("stop-probe", 5)),
+        ("probe crashed", FakeExec::status("stop-probe", 2)),
+        ("probe cannot run", FakeExec::timed_out("stop-probe")),
+    ] {
+        let outcome = run_tests_with_probe("rc:1:0\ndone:1:0\ntimeout:0\npgid:1:42\n", probe);
+        assert_eq!(
+            outcome.interrupted,
+            Some(Interrupted::StopUnconfirmed),
+            "{name} must not be reported as a normal exit: {outcome:?}"
+        );
+        assert!(!outcome.ok, "{name}");
+    }
+}
+
+#[test]
+fn a_marker_line_without_a_usable_value_is_unknown_not_a_normal_exit() {
+    // `timeout:` with an empty value cannot mean "no timer": guessing would
+    // turn an unreadable arbitration into a success.
+    for (name, markers) in [
+        ("empty timeout", "rc:1:0\ndone:1:0\ntimeout:\npgid:1:42\n"),
+        ("junk timeout", "rc:1:0\ndone:1:0\ntimeout:yes\npgid:1:42\n"),
+    ] {
+        let outcome = run_tests_with(markers, "LIVE 0\n");
+        assert_eq!(
+            outcome.interrupted,
+            Some(Interrupted::StopUnconfirmed),
+            "{name} must not be reported as a normal exit: {outcome:?}"
+        );
+        assert!(!outcome.ok, "{name}");
+    }
+}
+
+#[test]
+fn a_write_that_runs_out_of_the_agent_deadline_is_a_budget_timeout() {
+    let runner = FakeRunner::ready()
+        .with_exec(FakeExec::stdout("realpath", "/workspace/repo/a.txt\n"))
+        .with_write_failure(WriteFileFailure::TimedOut);
+    let mut tools = executor(&runner, config(1000, 1000, 30));
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let outcome = tools.execute(
+        &call("write_file", json!({"path": "a.txt", "content": "hello"})),
+        deadline,
+    );
+    assert!(!outcome.ok, "{outcome:?}");
+    assert_eq!(
+        outcome.interrupted,
+        Some(Interrupted::BudgetTimeout),
+        "the remaining wall clock, not the tool timeout, ended the write: {outcome:?}"
+    );
+    assert!(outcome.fatal.is_none(), "{outcome:?}");
+}
+
+#[test]
+fn a_write_that_runs_out_of_the_tool_timeout_is_not_a_budget_timeout() {
+    let runner = FakeRunner::ready()
+        .with_exec(FakeExec::stdout("realpath", "/workspace/repo/a.txt\n"))
+        .with_write_failure(WriteFileFailure::TimedOut);
+    let mut tools = executor(&runner, config(1000, 1000, 1));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let outcome = tools.execute(
+        &call("write_file", json!({"path": "a.txt", "content": "hello"})),
+        deadline,
+    );
+    assert!(!outcome.ok, "{outcome:?}");
+    assert_eq!(outcome.interrupted, Some(Interrupted::StopUnconfirmed));
 }
 
 #[test]
