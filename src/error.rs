@@ -164,7 +164,11 @@ const REGRADE_INPUT_CODES: &[ErrorCode] = &[
     ErrorCode::PathUnresolved,
 ];
 
-const INTERNAL_CODES: &[ErrorCode] = &[ErrorCode::RecordLockConflict, ErrorCode::Internal];
+const INTERNAL_CODES: &[ErrorCode] = &[
+    ErrorCode::RecordLockConflict,
+    ErrorCode::Internal,
+    ErrorCode::CommitUnconfirmed,
+];
 
 impl fmt::Display for Stage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -188,6 +192,7 @@ pub enum ErrorCode {
     ModelRateLimited,
     ModelResponse,
     ToolEnvironment,
+    CommitUnconfirmed,
     TaskParse,
     TaskSchema,
     TaskUnreadable,
@@ -231,7 +236,7 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every unique error code, in contract order.
-    pub const ALL: [ErrorCode; 47] = [
+    pub const ALL: [ErrorCode; 48] = [
         ErrorCode::RunConfigParse,
         ErrorCode::RunConfigSchema,
         ErrorCode::ModelUnavailable,
@@ -240,6 +245,7 @@ impl ErrorCode {
         ErrorCode::ModelRateLimited,
         ErrorCode::ModelResponse,
         ErrorCode::ToolEnvironment,
+        ErrorCode::CommitUnconfirmed,
         ErrorCode::TaskParse,
         ErrorCode::TaskSchema,
         ErrorCode::TaskUnreadable,
@@ -292,6 +298,7 @@ impl ErrorCode {
             ErrorCode::ModelRateLimited => "model-rate-limited",
             ErrorCode::ModelResponse => "model-response",
             ErrorCode::ToolEnvironment => "tool-environment",
+            ErrorCode::CommitUnconfirmed => "commit-unconfirmed",
             ErrorCode::TaskParse => "task-parse",
             ErrorCode::TaskSchema => "task-schema",
             ErrorCode::TaskUnreadable => "task-unreadable",
@@ -388,7 +395,9 @@ impl ErrorCode {
             | ErrorCode::CandidateMismatch
             | ErrorCode::ExpectationMismatch
             | ErrorCode::PathUnresolved => REGRADE_INPUT_ONLY,
-            ErrorCode::RecordLockConflict | ErrorCode::Internal => INTERNAL_ONLY,
+            ErrorCode::RecordLockConflict | ErrorCode::Internal | ErrorCode::CommitUnconfirmed => {
+                INTERNAL_ONLY
+            }
         }
     }
 }

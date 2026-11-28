@@ -128,6 +128,41 @@ fn request(temp: &TempDir, config: &str, script: &str) -> RunRequest {
     }
 }
 
+/// Writes a task file whose three anchors are absolute so a copy outside the
+/// repository still validates.
+fn absolute_task(temp: &TempDir, problem_bytes: &[u8]) -> PathBuf {
+    let problem = temp.path().join("problem.md");
+    fs::write(&problem, problem_bytes).unwrap();
+    let mut value: Value = serde_json::from_slice(&fs::read(path(TASK)).unwrap()).unwrap();
+    value["problemStatement"] = Value::String(problem.to_string_lossy().into_owned());
+    value["baseline"]["repository"] = Value::String(
+        path("target/sample-repos/shipping-threshold")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    value["grading"]["materialsDir"] = Value::String(
+        path("tasks/shipping-threshold/grading")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let file = temp.path().join("task.json");
+    fs::write(&file, serde_json::to_vec_pretty(&value).unwrap()).unwrap();
+    file
+}
+
+fn assert_verifiable(record: &rpatchtrial::run_record::RunRecord, dir: &Path) {
+    record
+        .validate()
+        .expect("the record satisfies the invariants");
+    record
+        .verify_dir(dir)
+        .expect("the record directory matches the record");
+    assert!(
+        dir.join("config.json").is_file(),
+        "config.json must be written for every record"
+    );
+}
+
 fn read_record(dir: &Path) -> Value {
     let run_dir = fs::read_dir(dir)
         .unwrap()
@@ -211,6 +246,84 @@ fn an_unreadable_task_writes_an_honest_input_failure() {
     assert!(outcome.record.tools.is_empty());
     assert!(!outcome.record.cleanup.attempted);
     assert!(!outcome.record.cleanup.verified);
+    assert_verifiable(&outcome.record, &outcome.record_dir);
+}
+
+#[test]
+fn a_readable_task_that_fails_to_parse_still_writes_a_valid_record() {
+    let temp = TempDir::new().unwrap();
+    let task_file = temp.path().join("malformed-task.json");
+    fs::write(&task_file, br#"{"schemaVersion": 1, "taskId": }"#).unwrap();
+    let runner = base_runner(Some(POST));
+    let request = RunRequest {
+        task_file,
+        config_file: path(CONFIG),
+        records_dir: temp.path().join("records"),
+        model_script: Some(path(FIX)),
+    };
+    let outcome = run(&request, &runner).expect("a malformed task still writes a record");
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.record.end_reason, EndReason::InputFailure);
+    let error = outcome.record.error.as_ref().expect("error");
+    assert_eq!(error.stage, Stage::TaskInput);
+    assert_ne!(error.code, Some(ErrorCode::Internal));
+    assert!(outcome.record.task.is_none());
+    assert!(outcome.record.task_source.is_none());
+    assert!(outcome.record.artifacts.task.is_none());
+    assert!(outcome.record.artifacts.task_anchored.is_none());
+    assert!(outcome.record.requests.is_empty());
+    assert!(runner.exec_commands().is_empty());
+    assert_verifiable(&outcome.record, &outcome.record_dir);
+}
+
+#[test]
+fn an_invalid_model_script_is_a_usage_error_before_any_work() {
+    let temp = TempDir::new().unwrap();
+    let script = temp.path().join("bad-script.json");
+    fs::write(&script, b"{not json").unwrap();
+    let runner = base_runner(Some(POST));
+    let records = temp.path().join("records");
+    let request = RunRequest {
+        task_file: path(TASK),
+        config_file: path(CONFIG),
+        records_dir: records.clone(),
+        model_script: Some(script),
+    };
+    // CLI contract §2.1: an unusable `--model-script` is a usage error, so no
+    // record is written and no container is created. It must be detected
+    // before the container starts and checkouts happen.
+    let error = run(&request, &runner).expect_err("an invalid script is a usage error");
+    assert_eq!(error.stage, Stage::AgentInput);
+    assert_eq!(error.code, Some(ErrorCode::RunConfigParse));
+    assert!(runner.exec_commands().is_empty());
+    assert!(runner.copied_inputs().is_empty());
+    assert!(
+        !records.exists(),
+        "a usage error must not create the records directory"
+    );
+}
+
+#[test]
+fn an_undecodable_problem_statement_fails_before_the_container_starts() {
+    let temp = TempDir::new().unwrap();
+    let task_file = absolute_task(&temp, &[0x23, 0x20, 0xff, 0xfe, 0x0a]);
+    let runner = base_runner(Some(POST));
+    let request = RunRequest {
+        task_file,
+        config_file: path(CONFIG),
+        records_dir: temp.path().join("records"),
+        model_script: Some(path(FIX)),
+    };
+    let outcome = run(&request, &runner).expect("an undecodable statement still writes a record");
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.record.end_reason, EndReason::InputFailure);
+    let error = outcome.record.error.as_ref().expect("error");
+    assert_eq!(error.stage, Stage::TaskInput);
+    assert_eq!(error.code, Some(ErrorCode::AnchorInvalid));
+    assert!(outcome.record.environment.container_id.is_none());
+    assert!(!outcome.record.cleanup.attempted);
+    assert!(runner.exec_commands().is_empty());
+    assert_verifiable(&outcome.record, &outcome.record_dir);
 }
 
 #[test]
@@ -289,6 +402,7 @@ fn the_run_root_lock_rejects_a_second_run_before_any_work() {
     assert!(outcome.record.tools.is_empty());
     assert!(!outcome.record.cleanup.attempted);
     assert!(runner.copied_inputs().is_empty());
+    assert_verifiable(&outcome.record, &outcome.record_dir);
 }
 
 #[test]
@@ -302,10 +416,161 @@ fn unreadable_post_head_ends_commit_unconfirmed_without_grading() {
         outcome.record.submission.absent_reason,
         Some(AbsentReason::CommitUnconfirmed)
     );
+    assert_eq!(
+        outcome
+            .record
+            .error
+            .as_ref()
+            .map(|error| (error.stage, error.code)),
+        Some((Stage::Internal, Some(ErrorCode::CommitUnconfirmed)))
+    );
     assert!(outcome.record.candidate.is_none());
     assert!(outcome.record.grading.is_none());
     assert!(!outcome.record.warnings.is_empty());
     assert!(outcome.record.cleanup.verified);
+    assert_verifiable(&outcome.record, &outcome.record_dir);
+}
+
+#[test]
+fn an_unconfirmed_second_commit_keeps_the_confirmed_history() {
+    let temp = TempDir::new().unwrap();
+    let mut runner = base_runner(Some(POST));
+    runner
+        .exec_script
+        .retain(|reply| reply.contains != "rev-parse HEAD");
+    // build one checkout read, commit A's two reads and commit B's pre-read
+    let reads = [
+        FakeExec::stdout_once("rev-parse HEAD", format!("{PRE}\n")),
+        FakeExec::stdout_once("rev-parse HEAD", format!("{PRE}\n")),
+        FakeExec::stdout_once("rev-parse HEAD", format!("{POST}\n")),
+        FakeExec::stdout_once("rev-parse HEAD", format!("{POST}\n")),
+        FakeExec::timed_out_once("rev-parse HEAD"),
+    ];
+    for (offset, reply) in reads.into_iter().enumerate() {
+        runner.exec_script.insert(offset, reply);
+    }
+    let outcome = run(
+        &request(
+            &temp,
+            CONFIG,
+            "tasks/shipping-threshold/fixtures/agent-scripts/commit-twice.json",
+        ),
+        &runner,
+    )
+    .expect("an unconfirmed second commit still writes a record");
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.record.end_reason, EndReason::InternalError);
+    assert_eq!(
+        outcome.record.submission.absent_reason,
+        Some(AbsentReason::CommitUnconfirmed)
+    );
+    assert_eq!(
+        outcome.record.submission.commits.len(),
+        1,
+        "the confirmed commit must survive: {:?}",
+        outcome.record.submission
+    );
+    assert_eq!(outcome.record.submission.commits[0].sha, POST);
+    assert!(outcome.record.submission.commit.is_none());
+    assert!(outcome.record.candidate.is_none());
+    assert!(outcome.record.grading.is_none());
+    let last = outcome.record.tools.last().expect("tools");
+    assert_eq!(
+        last.error_code,
+        Some(rpatchtrial::run_record::ToolErrorCode::CommitUnconfirmed)
+    );
+    assert_eq!(
+        outcome.record.error.as_ref().and_then(|error| error.code),
+        Some(ErrorCode::CommitUnconfirmed)
+    );
+    assert_verifiable(&outcome.record, &outcome.record_dir);
+}
+
+#[test]
+fn a_candidate_extraction_failure_keeps_the_confirmed_commit() {
+    let temp = TempDir::new().unwrap();
+    let mut runner = base_runner(Some(POST));
+    runner
+        .exec_script
+        .retain(|reply| reply.contains != "diff --full-index");
+    runner
+        .exec_script
+        .insert(0, FakeExec::status("diff --full-index", 128));
+    let outcome = run(&request(&temp, CONFIG, FIX), &runner)
+        .expect("an extraction failure still writes a record");
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.record.end_reason, EndReason::InternalError);
+    assert_eq!(
+        outcome
+            .record
+            .error
+            .as_ref()
+            .map(|error| (error.stage, error.code)),
+        Some((Stage::Internal, Some(ErrorCode::Internal)))
+    );
+    assert_eq!(
+        outcome.record.submission.commits.len(),
+        1,
+        "the confirmed commit must pair with its tool: {:?}",
+        outcome.record.submission
+    );
+    assert_eq!(outcome.record.submission.commits[0].sha, POST);
+    assert_eq!(
+        outcome.record.submission.absent_reason,
+        Some(AbsentReason::NoCommit)
+    );
+    assert!(outcome.record.candidate.is_none());
+    assert!(outcome.record.grading.is_none());
+    assert!(outcome
+        .record
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("candidate")));
+    assert_verifiable(&outcome.record, &outcome.record_dir);
+}
+
+#[test]
+fn a_readiness_failure_records_no_tool_loop_time() {
+    let temp = TempDir::new().unwrap();
+    let runner = FakeRunner::failing(FakeFailure::Readiness).with_image(task_image());
+    let outcome = run(&request(&temp, CONFIG, FIX), &runner).expect("readiness record");
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.record.end_reason, EndReason::ToolEnvironmentFailure);
+    assert!(outcome.record.requests.is_empty());
+    assert!(outcome.record.tools.is_empty());
+    assert_eq!(
+        outcome.record.usage.wall_clock_ms, 0,
+        "the tool loop never ran, so the loop wall clock must stay zero"
+    );
+    assert_verifiable(&outcome.record, &outcome.record_dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_grading_record_write_failure_reports_no_record_and_exits_seventy() {
+    let temp = TempDir::new().unwrap();
+    // `create_new` over an existing directory reports ACCESS_DENIED on
+    // Windows, so the grading lock cannot be taken and no grading record is
+    // written; the run record still has to be complete.
+    fs::create_dir_all(temp.path().join(".lock")).unwrap();
+    let runner = base_runner(Some(POST));
+    let outcome = run(&request(&temp, CONFIG, FIX), &runner).expect("run record is written");
+    assert_eq!(outcome.exit_code, 70);
+    assert!(outcome.record.candidate.is_some());
+    let grading = outcome.record.grading.as_ref().expect("grading attempted");
+    assert!(grading.attempted);
+    assert!(grading.record_id.is_none());
+    assert_eq!(
+        grading.outcome,
+        rpatchtrial::run_record::GradingOutcome::Error
+    );
+    assert!(!grading.regradable);
+    assert!(outcome
+        .record
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("grading record could not be written")));
+    assert_verifiable(&outcome.record, &outcome.record_dir);
 }
 
 #[test]

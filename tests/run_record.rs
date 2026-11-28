@@ -20,6 +20,7 @@ use tempfile::TempDir;
 const TASK_BYTES: &[u8] = include_bytes!("../tasks/shipping-threshold/task.json");
 const PRE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const POST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const POST_2: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const CREATED: &str = "2026-11-27T02:00:00Z";
 
 fn config() -> rpatchtrial::run_config::ResolvedConfig {
@@ -589,7 +590,7 @@ fn commit_unconfirmed_is_tied_to_the_terminal_commit_tool() {
     record.end_reason = EndReason::InternalError;
     record.error = Some(RunError {
         stage: Stage::Internal,
-        code: Some(ErrorCode::Internal),
+        code: Some(ErrorCode::CommitUnconfirmed),
         message: "commit-unconfirmed".to_string(),
     });
     record.submission = Submission::none(rpatchtrial::run_record::AbsentReason::CommitUnconfirmed);
@@ -624,6 +625,71 @@ fn commit_unconfirmed_is_tied_to_the_terminal_commit_tool() {
         .push(request(3, 3, &with_request.tools));
     with_request.usage.requests_used = 3;
     assert_eq!(violation(&with_request), rules::INTERRUPT);
+}
+
+#[test]
+fn commit_unconfirmed_requires_its_own_error_code() {
+    let mut record = valid_submitted();
+    record.end_reason = EndReason::InternalError;
+    record.error = Some(RunError {
+        stage: Stage::Internal,
+        code: Some(ErrorCode::Internal),
+        message: "commit-unconfirmed".to_string(),
+    });
+    record.submission = Submission::none(rpatchtrial::run_record::AbsentReason::CommitUnconfirmed);
+    record.candidate = None;
+    record.grading = None;
+    record.artifacts.candidate = None;
+    record.artifacts.grading_record_dir = None;
+    let mut tool = commit_tool(2, 2, 2, POST);
+    tool.ok = false;
+    tool.commit_sha = None;
+    tool.error_code = Some(ToolErrorCode::CommitUnconfirmed);
+    tool.interrupted = None;
+    record.tools = vec![read_tool(1, 1, 1), tool];
+    record.requests = vec![request(1, 1, &record.tools), request(2, 2, &record.tools)];
+    record.usage.requests_used = 2;
+    record.warnings.push("HEAD may have advanced".to_string());
+    assert_eq!(violation(&record), rules::COMMIT_UNCONFIRMED);
+}
+
+#[test]
+fn an_unconfirmed_commit_may_keep_earlier_confirmed_commits() {
+    let mut record = valid_submitted();
+    let first = commit_tool(2, 2, 2, POST);
+    let mut second = commit_tool(3, 3, 3, POST_2);
+    second.ok = false;
+    second.commit_sha = None;
+    second.error_code = Some(ToolErrorCode::CommitUnconfirmed);
+    second.interrupted = None;
+    record.tools = vec![read_tool(1, 1, 1), first, second];
+    record.requests = vec![
+        request(1, 1, &record.tools),
+        request(2, 2, &record.tools),
+        request(3, 3, &record.tools),
+    ];
+    record.usage.requests_used = 3;
+    record.submission.commits = vec![rpatchtrial::run_record::CommitRecord {
+        tool_seq: 2,
+        sha: POST.to_string(),
+    }];
+    record.submission.commit = None;
+    record.submission.absent_reason =
+        Some(rpatchtrial::run_record::AbsentReason::CommitUnconfirmed);
+    record.end_reason = EndReason::InternalError;
+    record.error = Some(RunError {
+        stage: Stage::Internal,
+        code: Some(ErrorCode::CommitUnconfirmed),
+        message: "commit-unconfirmed".to_string(),
+    });
+    record.candidate = None;
+    record.grading = None;
+    record.artifacts.candidate = None;
+    record.artifacts.grading_record_dir = None;
+    record.warnings.push("HEAD may have advanced".to_string());
+    record
+        .validate()
+        .expect("a confirmed history survives an unconfirmed commit");
 }
 
 #[test]

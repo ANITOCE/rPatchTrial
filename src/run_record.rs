@@ -1082,7 +1082,7 @@ fn validate_commit_unconfirmed(record: &RunRecord) -> std::result::Result<(), Re
     }
     if record.end_reason != EndReason::InternalError
         || record.error.as_ref().is_none_or(|error| {
-            error.stage != Stage::Internal || error.code != Some(ErrorCode::Internal)
+            error.stage != Stage::Internal || error.code != Some(ErrorCode::CommitUnconfirmed)
         })
     {
         return Err(fail(
@@ -1388,10 +1388,14 @@ fn validate_artifacts(record: &RunRecord) -> std::result::Result<(), RecordViola
     if record.artifacts.config != "config.json" {
         return Err(fail(rules::ARTIFACTS, "config artifact is fixed"));
     }
-    if record.grading.is_some() != record.artifacts.grading_record_dir.is_some() {
+    let grading_dir = record
+        .grading
+        .as_ref()
+        .and_then(|grading| grading.record_dir.as_ref());
+    if grading_dir.is_some() != record.artifacts.grading_record_dir.is_some() {
         return Err(fail(
             rules::ARTIFACTS,
-            "grading and artifacts.gradingRecordDir must agree",
+            "a grading record directory requires artifacts.gradingRecordDir",
         ));
     }
     Ok(())

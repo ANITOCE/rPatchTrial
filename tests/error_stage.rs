@@ -143,7 +143,11 @@ fn stage_code_tables_match_contract() {
     );
     assert_eq!(
         codes_of(Stage::Internal),
-        vec![ErrorCode::RecordLockConflict, ErrorCode::Internal]
+        vec![
+            ErrorCode::RecordLockConflict,
+            ErrorCode::Internal,
+            ErrorCode::CommitUnconfirmed
+        ]
     );
 }
 
@@ -158,6 +162,7 @@ fn error_code_spellings_and_round_trip() {
         "model-rate-limited",
         "model-response",
         "tool-environment",
+        "commit-unconfirmed",
         "task-parse",
         "task-schema",
         "task-unreadable",
@@ -267,6 +272,10 @@ fn code_stage_membership_matches_contract() {
     assert_eq!(stages_of(ErrorCode::Internal), vec![Stage::Internal]);
     assert_eq!(
         stages_of(ErrorCode::RecordLockConflict),
+        vec![Stage::Internal]
+    );
+    assert_eq!(
+        stages_of(ErrorCode::CommitUnconfirmed),
         vec![Stage::Internal]
     );
 

@@ -84,13 +84,14 @@ pub fn run(request: &RunRequest, runner: &dyn ContainerRunner) -> Result<RunOutc
         }
     }
     if let Some(script) = &request.model_script {
-        fs::File::open(script).map_err(|error| {
+        let bytes = fs::read(script).map_err(|error| {
             StageError::new(
                 Stage::AgentInput,
                 ErrorCode::RunConfigParse,
                 format!("cannot read model script {}: {error}", script.display()),
             )
         })?;
+        ScriptedModel::from_bytes(&bytes)?;
     }
 
     let started_at = SystemTime::now();
@@ -141,13 +142,8 @@ pub fn run(request: &RunRequest, runner: &dyn ContainerRunner) -> Result<RunOutc
     let loaded = match task::load_task_bytes(&request.task_file, &bytes) {
         Ok(loaded) => loaded,
         Err(error) => {
-            record.task_source = task::task_source_from_bytes(&request.task_file, &bytes)
-                .ok()
-                .map(|source| RunTaskSource {
-                    file: source.file,
-                    base_dir: source.base_dir,
-                    digest: source.digest.unwrap_or_default(),
-                });
+            // A task that cannot be parsed has no snapshot, so invariant 14
+            // forbids pointing taskSource at the bytes we failed to read.
             return fail_before_container(
                 request,
                 &run_dir,
@@ -190,6 +186,34 @@ pub fn run(request: &RunRequest, runner: &dyn ContainerRunner) -> Result<RunOutc
             started,
         );
     }
+    let mut client: Box<dyn ModelClient> = match &request.model_script {
+        Some(script) => Box::new(ScriptedModel::from_path(script)?),
+        None => {
+            let key = std::env::var(&config.model.api_key_env).unwrap_or_default();
+            if key.is_empty() {
+                return Err(StageError::new(
+                    Stage::AgentInput,
+                    ErrorCode::RunConfigSchema,
+                    "the model credential environment variable is not set",
+                ));
+            }
+            Box::new(DeepSeekClient::new(&config.model.base_url, key))
+        }
+    };
+    let messages = match read_problem_statement(&loaded) {
+        Ok(messages) => messages,
+        Err(error) => {
+            return fail_before_container(
+                request,
+                &run_dir,
+                record,
+                error,
+                EndReason::InputFailure,
+                started_at,
+                started,
+            );
+        }
+    };
     let image = match preflight_image(runner, &loaded.task) {
         Ok(image) => image,
         Err(error) => {
@@ -253,7 +277,6 @@ pub fn run(request: &RunRequest, runner: &dyn ContainerRunner) -> Result<RunOutc
             message: error.message,
         });
         record.timing = timing(created_at.clone(), started_at, started);
-        record.usage.wall_clock_ms = started.elapsed().as_millis() as u64;
         return finish_record(&run_dir, record);
     }
     let baseline_sha = match grading::checkout_baseline(runner, &container, &loaded.task) {
@@ -274,39 +297,12 @@ pub fn run(request: &RunRequest, runner: &dyn ContainerRunner) -> Result<RunOutc
                 message: error.message,
             });
             record.timing = timing(created_at, started_at, started);
-            record.usage.wall_clock_ms = started.elapsed().as_millis() as u64;
             return finish_record(&run_dir, record);
         }
     };
     record.environment.baseline_sha = Some(baseline_sha.clone());
-
-    let mut client: Box<dyn ModelClient> = match &request.model_script {
-        Some(script) => Box::new(ScriptedModel::from_path(script)?),
-        None => {
-            let key = std::env::var(&config.model.api_key_env).unwrap_or_default();
-            if key.is_empty() {
-                return Err(StageError::new(
-                    Stage::AgentInput,
-                    ErrorCode::RunConfigSchema,
-                    "the model credential disappeared before the loop",
-                ));
-            }
-            Box::new(DeepSeekClient::new(&config.model.base_url, key))
-        }
-    };
     record.config = config.clone();
 
-    let problem = fs::read_to_string(&loaded.paths.problem_statement).map_err(|error| {
-        StageError::new(
-            Stage::TaskInput,
-            ErrorCode::AnchorInvalid,
-            format!(
-                "cannot read problem statement {}: {error}",
-                loaded.paths.problem_statement.display()
-            ),
-        )
-    })?;
-    let messages = initial_messages(&loaded.task, &problem);
     let deadline = Instant::now() + Duration::from_secs(config.limits.wall_clock_seconds);
     let mut executor = ContainerToolExecutor::new(runner, container.clone(), config.clone());
     let outcome = run_agent(
@@ -344,14 +340,18 @@ pub fn run(request: &RunRequest, runner: &dyn ContainerRunner) -> Result<RunOutc
             && tool.error_code == Some(run_record::ToolErrorCode::CommitUnconfirmed)
     });
     if unconfirmed {
-        submission = Submission::none(AbsentReason::CommitUnconfirmed);
+        // The confirmed history stays factual; only the candidate pointer is
+        // unknown because HEAD could not be read.
+        submission.commit = None;
+        submission.absent_reason = Some(AbsentReason::CommitUnconfirmed);
         end_reason = EndReason::InternalError;
         error = Some(RunError {
             stage: Stage::Internal,
-            code: Some(ErrorCode::Internal),
+            code: Some(ErrorCode::CommitUnconfirmed),
             message: "commit-unconfirmed".to_string(),
         });
         exhausted = None;
+        warnings.push("HEAD may have advanced; the workspace must not be reused".to_string());
     } else if let Some(last) = submission.commits.last() {
         submission.commit = Some(last.sha.clone());
         submission.absent_reason = None;
@@ -376,7 +376,8 @@ pub fn run(request: &RunRequest, runner: &dyn ContainerRunner) -> Result<RunOutc
                 candidate_path = Some(path);
             }
             Err(failure) => {
-                submission = Submission::none(AbsentReason::NoCommit);
+                submission.commit = None;
+                submission.absent_reason = Some(AbsentReason::NoCommit);
                 end_reason = EndReason::InternalError;
                 error = Some(RunError {
                     stage: Stage::Internal,
@@ -523,6 +524,17 @@ fn lock_conflict_outcome(
 }
 
 fn finish_record(dir: &Path, record: RunRecord) -> Result<RunOutcome> {
+    // `artifacts.config` is a fixed pointer, so every written record must come
+    // with the resolved configuration next to it — including the records that
+    // end before the task is parsed.
+    let config_json = serde_json::to_vec_pretty(&record.config).map_err(|error| {
+        StageError::new(
+            Stage::Internal,
+            ErrorCode::Internal,
+            format!("cannot serialize config.json: {error}"),
+        )
+    })?;
+    run_record::write_artifact(dir, "config.json", &config_json)?;
     if let Err(violation) = record.validate() {
         return Err(StageError::new(
             Stage::Internal,
@@ -590,6 +602,25 @@ fn verify_task(loaded: &LoadedTask) -> Result<()> {
     loaded.task.verify_anchors(&loaded.paths.task_file)?;
     loaded.task.verify_files(&loaded.paths.task_file)?;
     crate::gitrepo::verify_baseline(&loaded.paths.repository, &loaded.task.baseline.commit)
+}
+
+/// Reads the problem statement before any container exists.
+///
+/// The anchor check only proves the file is there; a statement that cannot be
+/// decoded must still end as a task-input failure with a written record rather
+/// than as an unrecorded error after the container has started.
+fn read_problem_statement(loaded: &LoadedTask) -> Result<Vec<Value>> {
+    let problem = fs::read_to_string(&loaded.paths.problem_statement).map_err(|error| {
+        StageError::new(
+            Stage::TaskInput,
+            ErrorCode::AnchorInvalid,
+            format!(
+                "cannot read problem statement {}: {error}",
+                loaded.paths.problem_statement.display()
+            ),
+        )
+    })?;
+    Ok(initial_messages(&loaded.task, &problem))
 }
 
 fn preflight_image(
