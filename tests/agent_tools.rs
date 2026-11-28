@@ -56,7 +56,6 @@ fn executor<'a>(
         runner,
         rpatchtrial::docker::ContainerId("fake-container".into()),
         config,
-        PRE,
     )
 }
 

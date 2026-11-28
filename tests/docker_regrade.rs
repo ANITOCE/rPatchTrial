@@ -333,3 +333,61 @@ fn repeated_regrades_are_consistent_and_preserve_the_saved_record() {
     );
     println!("original record unchanged: {} files", original_hashes.len());
 }
+
+#[test]
+#[ignore]
+fn run_record_regrades_twice_with_the_exact_parent() {
+    use rpatchtrial::run::{run, RunRequest};
+    use tempfile::TempDir;
+
+    let temp = TempDir::new().unwrap();
+    let records = temp.path().join("runs");
+    let request = RunRequest {
+        task_file: project_root().join("tasks/shipping-threshold/task.json"),
+        config_file: project_root().join("tasks/shipping-threshold/run-config.example.json"),
+        records_dir: records.clone(),
+        model_script: Some(
+            project_root()
+                .join("tasks/shipping-threshold/fixtures/agent-scripts/fix-and-commit.json"),
+        ),
+    };
+    let runner = DockerCli::new();
+    let run_outcome = run(&request, &runner).expect("scripted run writes a record");
+    assert_eq!(run_outcome.exit_code, 0, "{:?}", run_outcome.record.error);
+    let binding = run_outcome.record.grading.as_ref().expect("grading");
+    assert!(binding.regradable, "{:?}", binding.regradable_reason);
+    let parent_id = binding.record_id.clone().expect("record id");
+    let parent_dir = PathBuf::from(binding.record_dir.as_ref().expect("record dir"));
+    let before = fs::read(parent_dir.join("record.json")).expect("parent record");
+    let parent = record::read_record(&parent_dir).expect("parent parses");
+    let task = parent.task.as_ref().expect("task snapshot");
+
+    let make_request = || RegradeRequest {
+        record_dir: parent_dir.clone(),
+        expect_baseline: task.baseline_commit.clone(),
+        expect_image: task.image_digest.clone(),
+        expect_tests: task.tests_digest.clone(),
+        records_dir: records.clone(),
+        timeout_seconds: None,
+    };
+    let first = grading::regrade(&make_request(), &runner).expect("first regrade");
+    let second = grading::regrade(&make_request(), &runner).expect("second regrade");
+    assert_eq!(first.exit_code, 0);
+    assert_eq!(second.exit_code, 0);
+    assert_eq!(
+        first.record.parent_record_id.as_deref(),
+        Some(parent_id.as_str())
+    );
+    assert_eq!(
+        second.record.parent_record_id.as_deref(),
+        Some(parent_id.as_str())
+    );
+    assert_ne!(first.record.record_id, second.record.record_id);
+    assert_eq!(first.record.outcome, Outcome::Passed);
+    assert_eq!(second.record.outcome, Outcome::Passed);
+    assert_eq!(first.record.checks, second.record.checks);
+    assert_eq!(
+        fs::read(parent_dir.join("record.json")).expect("parent record after"),
+        before
+    );
+}

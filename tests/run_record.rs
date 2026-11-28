@@ -20,7 +20,6 @@ use tempfile::TempDir;
 const TASK_BYTES: &[u8] = include_bytes!("../tasks/shipping-threshold/task.json");
 const PRE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const POST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-const POST2: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const CREATED: &str = "2026-11-27T02:00:00Z";
 
 fn config() -> rpatchtrial::run_config::ResolvedConfig {

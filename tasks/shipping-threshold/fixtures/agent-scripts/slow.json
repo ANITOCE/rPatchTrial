@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "steps": [
+    {
+      "respond": {
+        "delayMs": 2000,
+        "content": "This response arrives after the wall-clock budget."
+      }
+    }
+  ]
+}
