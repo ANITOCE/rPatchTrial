@@ -114,7 +114,7 @@ The task runs offline. Phase 01 builds and calibrates the fixture repository, re
   - `P02-A3` A controlled model triggers natural termination without submission, budget exhaustion, and tool environment failure. Verify each record, actual request counts, and applicable container cleanup evidence. Independently regrading a saved task and candidate produces a new record traceable to the original grade (G2, G4, G5).
   - `P02-A4` Use a controlled model to run the actual `shipping-threshold` development test, read its failure, edit the shipping implementation, rerun the test successfully, and submit. The run record links the failure result, later model request, edit, rerun, and submission. All three independent grading checks pass (G2, G4, G5).
 
-- Status and public commit or PR references — `in-progress`. P0–P13 completed on the Phase branch and passed independent review: the fixed task, the `shipping-threshold` fixture, the Windows grading/regrading CLI, the failure-fixture matrix and a desensitized sample record are delivered locally, and candidate `2955e5a` passed the full gates and the real-container calibration. `feat/first-mvp-phase1` has been merged into `feat/first-mvp`; the public PR and post-merge verification complete together after all phases, per the owner's plan, and the references follow then.
+- Status and public commit or PR references — `planned`. Public references are pending delivery.
 
 ### 4.3 Sequencing and Independent Work
 
