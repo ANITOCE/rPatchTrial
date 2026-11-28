@@ -500,6 +500,20 @@ impl ScriptedModel {
                 ),
             ));
         }
+        // The record schema requires a non-empty tool name in both
+        // `requests[].toolCalls[].name` and `tools[].name`, so a stand-in that
+        // could emit an empty one may never run.
+        for (index, step) in script.steps.iter().enumerate() {
+            for call in step.respond.tool_calls.iter().flatten() {
+                if call.name.trim().is_empty() {
+                    return Err(crate::error::StageError::new(
+                        crate::error::Stage::AgentInput,
+                        ErrorCode::RunConfigParse,
+                        format!("model script step {} has an empty tool name", index + 1),
+                    ));
+                }
+            }
+        }
         Ok(Self { script, next: 0 })
     }
 

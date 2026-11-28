@@ -597,39 +597,66 @@ pub struct MarkerState {
     pub pgid: Option<String>,
 }
 
-fn marker_value(value: &str) -> Option<String> {
-    value
-        .strip_prefix("1:")
-        .map(|contents| contents.trim().to_string())
+enum MarkerValue {
+    Absent,
+    Present(String),
+}
+
+/// `0:` means the marker file does not exist; `1:<value>` must carry a usable
+/// value, otherwise the reader output is treated as unreadable.
+fn marker_value(value: &str) -> Option<MarkerValue> {
+    if let Some(rest) = value.strip_prefix("0:") {
+        return rest.trim().is_empty().then_some(MarkerValue::Absent);
+    }
+    let rest = value.strip_prefix("1:")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    Some(MarkerValue::Present(rest.to_string()))
 }
 
 fn parse_markers(stdout: &str) -> Option<MarkerState> {
     let mut rc = None;
     let mut done = None;
-    let mut timeout = false;
+    let mut timeout = None;
     let mut pgid = None;
     for line in stdout.lines() {
         if let Some(value) = line.strip_prefix("rc:") {
-            rc = marker_value(value);
+            rc = Some(marker_value(value)?);
         } else if let Some(value) = line.strip_prefix("done:") {
-            done = marker_value(value);
+            done = Some(marker_value(value)?);
         } else if let Some(value) = line.strip_prefix("timeout:") {
             // A marker line without a usable value means the arbitration could
             // not be read; guessing "no timer" would report a normal finish.
-            timeout = match value.trim() {
+            timeout = Some(match value.trim() {
                 "1" => true,
                 "0" => false,
                 _ => return None,
-            };
+            });
         } else if let Some(value) = line.strip_prefix("pgid:") {
-            pgid = marker_value(value).filter(|value| !value.is_empty());
+            pgid = Some(marker_value(value)?);
         }
     }
+    // The reader emits all four lines unconditionally, so a missing line means
+    // its output was cut off and no row of the arbitration can be trusted.
+    let rc = rc?;
+    let done = done?;
+    let timeout = timeout?;
+    let pgid = pgid?;
     Some(MarkerState {
-        rc,
-        done,
+        rc: match rc {
+            MarkerValue::Absent => None,
+            MarkerValue::Present(value) => Some(value),
+        },
+        done: match done {
+            MarkerValue::Absent => None,
+            MarkerValue::Present(value) => Some(value),
+        },
         timeout,
-        pgid,
+        pgid: match pgid {
+            MarkerValue::Absent => None,
+            MarkerValue::Present(value) => Some(value),
+        },
     })
 }
 

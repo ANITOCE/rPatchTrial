@@ -873,11 +873,22 @@ fn only_an_exact_probe_line_confirms_that_the_group_stopped() {
 
 #[test]
 fn a_marker_line_without_a_usable_value_is_unknown_not_a_normal_exit() {
-    // `timeout:` with an empty value cannot mean "no timer": guessing would
+    // `timeout:` with an empty value cannot mean "no timer", and a marker line
+    // that is missing or empty means the collection was cut off: guessing would
     // turn an unreadable arbitration into a success.
     for (name, markers) in [
         ("empty timeout", "rc:1:0\ndone:1:0\ntimeout:\npgid:1:42\n"),
         ("junk timeout", "rc:1:0\ndone:1:0\ntimeout:yes\npgid:1:42\n"),
+        ("missing timeout line", "rc:1:0\ndone:1:0\npgid:1:42\n"),
+        ("empty rc value", "rc:1:\ndone:1:0\ntimeout:0\npgid:1:42\n"),
+        (
+            "empty done value",
+            "rc:1:0\ndone:1:\ntimeout:0\npgid:1:42\n",
+        ),
+        ("empty pgid value", "rc:1:0\ndone:1:0\ntimeout:0\npgid:1:\n"),
+        ("missing rc line", "done:1:0\ntimeout:0\npgid:1:42\n"),
+        ("missing done line", "rc:1:0\ntimeout:0\npgid:1:42\n"),
+        ("missing pgid line", "rc:1:0\ndone:1:0\ntimeout:0\n"),
     ] {
         let outcome = run_tests_with(markers, "LIVE 0\n");
         assert_eq!(
@@ -887,6 +898,10 @@ fn a_marker_line_without_a_usable_value_is_unknown_not_a_normal_exit() {
         );
         assert!(!outcome.ok, "{name}");
     }
+    // Positive control: all four lines present with usable values.
+    let complete = run_tests_with("rc:1:0\ndone:1:0\ntimeout:0\npgid:1:42\n", "LIVE 0\n");
+    assert!(complete.ok, "{complete:?}");
+    assert_eq!(complete.interrupted, None);
 }
 
 #[test]

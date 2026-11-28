@@ -178,6 +178,23 @@ pub fn run(request: &RunRequest, runner: &dyn ContainerRunner) -> Result<RunOutc
             started,
         );
     }
+    // The problem statement is part of the task input (CLI §2 step 5), so it is
+    // decoded before the credential is inspected: a broken task must produce
+    // its record in both modes.
+    let messages = match read_problem_statement(&loaded) {
+        Ok(messages) => messages,
+        Err(error) => {
+            return fail_before_container(
+                request,
+                &run_dir,
+                record,
+                error,
+                EndReason::InputFailure,
+                started_at,
+                started,
+            );
+        }
+    };
     let mut client: Box<dyn ModelClient> = match &request.model_script {
         Some(script) => Box::new(ScriptedModel::from_path(script)?),
         None => {
@@ -198,20 +215,6 @@ pub fn run(request: &RunRequest, runner: &dyn ContainerRunner) -> Result<RunOutc
                 ));
             }
             Box::new(DeepSeekClient::new(&config.model.base_url, key))
-        }
-    };
-    let messages = match read_problem_statement(&loaded) {
-        Ok(messages) => messages,
-        Err(error) => {
-            return fail_before_container(
-                request,
-                &run_dir,
-                record,
-                error,
-                EndReason::InputFailure,
-                started_at,
-                started,
-            );
         }
     };
     let image = match preflight_image(runner, &loaded.task) {

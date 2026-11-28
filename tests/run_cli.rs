@@ -142,6 +142,84 @@ fn the_run_root_lock_is_reported_before_a_missing_credential() {
 }
 
 #[test]
+fn an_undecodable_problem_statement_is_recorded_before_a_missing_credential() {
+    // The problem statement belongs to the task input, so its failure must be
+    // recorded in both modes even when the credential is also missing.
+    let temp = TempDir::new().unwrap();
+    let problem = temp.path().join("problem.md");
+    fs::write(&problem, [0x23, 0x20, 0xff, 0xfe, 0x0a]).unwrap();
+    let mut value: Value =
+        serde_json::from_slice(&fs::read(path("tasks/shipping-threshold/task.json")).unwrap())
+            .unwrap();
+    value["problemStatement"] = json!(problem.to_string_lossy());
+    value["baseline"]["repository"] =
+        json!(path("target/sample-repos/shipping-threshold").to_string_lossy());
+    value["grading"]["materialsDir"] =
+        json!(path("tasks/shipping-threshold/grading").to_string_lossy());
+    let task = temp.path().join("task.json");
+    fs::write(&task, serde_json::to_vec(&value).unwrap()).unwrap();
+    let records = temp.path().join("runs");
+    let config = write_config(&temp, "https://api.deepseek.com", "RPT_UNSET_KEY_XYZ");
+    std::env::remove_var("RPT_UNSET_KEY_XYZ");
+    let output = cli(
+        &[
+            "run",
+            "--task",
+            task.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--records-dir",
+            records.to_str().unwrap(),
+        ],
+        &runner(),
+    );
+    assert_eq!(output.exit_code, 2, "{}", output.stderr);
+    let run_dir = fs::read_dir(&records)
+        .unwrap()
+        .filter_map(Result::ok)
+        .find(|entry| entry.path().join("run.json").is_file())
+        .expect("the task failure must be recorded");
+    let record: Value =
+        serde_json::from_slice(&fs::read(run_dir.path().join("run.json")).unwrap()).unwrap();
+    assert_eq!(record["endReason"], "input-failure");
+    assert_eq!(record["error"]["stage"], "task-input");
+    assert_eq!(record["error"]["code"], "anchor-invalid");
+    assert!(record["cleanup"]["attempted"] == json!(false));
+}
+
+#[test]
+fn a_script_with_an_empty_tool_name_is_a_usage_error() {
+    let temp = TempDir::new().unwrap();
+    let script = temp.path().join("empty-name.json");
+    fs::write(
+        &script,
+        br#"{"schemaVersion":1,"steps":[{"respond":{"toolCalls":[{"name":"  ","arguments":{}}]}}]}"#,
+    )
+    .unwrap();
+    let records = temp.path().join("runs");
+    let runner = runner();
+    let output = cli(
+        &[
+            "run",
+            "--task",
+            path("tasks/shipping-threshold/task.json").to_str().unwrap(),
+            "--config",
+            path("tasks/shipping-threshold/run-config.example.json")
+                .to_str()
+                .unwrap(),
+            "--records-dir",
+            records.to_str().unwrap(),
+            "--model-script",
+            script.to_str().unwrap(),
+        ],
+        &runner,
+    );
+    assert_eq!(output.exit_code, 64, "{}", output.stderr);
+    assert!(!records.exists(), "no record directory may be created");
+    assert!(runner.exec_commands().is_empty(), "no container work");
+}
+
+#[test]
 fn thinking_mode_is_rejected_as_usage_error() {
     let temp = TempDir::new().unwrap();
     let records = temp.path().join("runs");
