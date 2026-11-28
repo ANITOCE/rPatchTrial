@@ -63,13 +63,18 @@ pub fn run(request: &RunRequest, runner: &dyn ContainerRunner) -> Result<RunOutc
             format!("cannot read {}: {error}", request.config_file.display()),
         )
     })?;
-    let permissive = run_config::parse_config(
+    let mut permissive = run_config::parse_config(
         &config_bytes,
         &task::Budgets {
             agent_wall_clock_seconds: u64::MAX,
             max_model_requests: u64::MAX,
         },
     )?;
+    // Script mode is part of the command, not of the task, so the switch must
+    // happen before any record can be written.
+    if request.model_script.is_some() {
+        permissive.use_scripted_model();
+    }
     if request.model_script.is_none() {
         let key = std::env::var(&permissive.model.api_key_env).unwrap_or_default();
         if key.is_empty() {
@@ -365,20 +370,49 @@ pub fn run(request: &RunRequest, runner: &dyn ContainerRunner) -> Result<RunOutc
             }
             Ok(patch) => {
                 let path = run_dir.join("candidate.patch");
-                run_record::write_artifact(&run_dir, "candidate.patch", &patch)?;
-                record.candidate = Some(CandidateRecord {
-                    commit: last.sha.clone(),
-                    path: "candidate.patch".to_string(),
-                    sha256: digest::sha256_digest(&patch),
-                    bytes: patch.len() as u64,
-                });
-                record.artifacts.candidate = Some("candidate.patch".to_string());
-                candidate_path = Some(path);
+                match run_record::write_artifact(&run_dir, "candidate.patch", &patch) {
+                    Ok(()) => {
+                        record.candidate = Some(CandidateRecord {
+                            commit: last.sha.clone(),
+                            path: "candidate.patch".to_string(),
+                            sha256: digest::sha256_digest(&patch),
+                            bytes: patch.len() as u64,
+                        });
+                        record.artifacts.candidate = Some("candidate.patch".to_string());
+                        candidate_path = Some(path);
+                    }
+                    Err(write_error) => {
+                        // The container is still running: keep going so the
+                        // cleanup and the record are still produced.
+                        submission.commit = None;
+                        submission.absent_reason = Some(AbsentReason::NoCommit);
+                        end_reason = EndReason::InternalError;
+                        exhausted = None;
+                        error = Some(RunError {
+                            stage: Stage::Internal,
+                            code: Some(ErrorCode::Internal),
+                            message: format!(
+                                "cannot write the candidate patch: {}",
+                                write_error.message
+                            ),
+                        });
+                        warnings.push("candidate patch could not be written".to_string());
+                    }
+                }
             }
             Err(failure) => {
                 submission.commit = None;
                 submission.absent_reason = Some(AbsentReason::NoCommit);
                 end_reason = EndReason::InternalError;
+                // `internal-error` cannot carry a budget marker, so the earlier
+                // exhaustion is reported as a warning instead.
+                if exhausted.is_some() {
+                    warnings.push(
+                        "the wall-clock budget was exhausted before the candidate failed"
+                            .to_string(),
+                    );
+                }
+                exhausted = None;
                 error = Some(RunError {
                     stage: Stage::Internal,
                     code: Some(ErrorCode::Internal),

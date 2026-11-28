@@ -654,6 +654,30 @@ fn commit_unconfirmed_requires_its_own_error_code() {
 }
 
 #[test]
+fn a_top_level_commit_unconfirmed_code_requires_the_matching_shape() {
+    // data-model §2.6 6b: the code and the shape are bound in both directions,
+    // so a stray code cannot describe a run that never lost HEAD. The record
+    // below has no successful commit tool at all, only the top-level code.
+    let mut record = valid_submitted();
+    record.end_reason = EndReason::InternalError;
+    record.error = Some(RunError {
+        stage: Stage::Internal,
+        code: Some(ErrorCode::CommitUnconfirmed),
+        message: "commit-unconfirmed".to_string(),
+    });
+    record.tools = vec![read_tool(1, 1, 1), read_tool(2, 2, 2)];
+    record.requests = vec![request(1, 1, &record.tools), request(2, 2, &record.tools)];
+    record.usage.requests_used = 2;
+    record.submission = Submission::none(rpatchtrial::run_record::AbsentReason::NoCommit);
+    record.candidate = None;
+    record.grading = None;
+    record.artifacts.candidate = None;
+    record.artifacts.grading_record_dir = None;
+    record.warnings.push("no candidate".to_string());
+    assert_eq!(violation(&record), rules::COMMIT_UNCONFIRMED);
+}
+
+#[test]
 fn an_unconfirmed_commit_may_keep_earlier_confirmed_commits() {
     let mut record = valid_submitted();
     let first = commit_tool(2, 2, 2, POST);

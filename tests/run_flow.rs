@@ -530,6 +530,118 @@ fn a_candidate_extraction_failure_keeps_the_confirmed_commit() {
 }
 
 #[test]
+fn a_scripted_run_records_script_mode_before_the_task_is_read() {
+    // model-tools §5: with `--model-script` the record must name the stand-in.
+    // The unreadable-task record is written before the task is parsed, so the
+    // switch has to happen at configuration time.
+    let temp = TempDir::new().unwrap();
+    let runner = FakeRunner::ready();
+    let request = RunRequest {
+        task_file: temp.path().join("missing-task.json"),
+        config_file: path(CONFIG),
+        records_dir: temp.path().join("records"),
+        model_script: Some(path(FIX)),
+    };
+    let outcome = run(&request, &runner).expect("record");
+    assert_eq!(
+        outcome.record.config.model.provider, "script",
+        "the record must name the scripted provider"
+    );
+    assert_eq!(outcome.record.config.model.base_url, "script://");
+
+    // The same holds for the run-root lock record.
+    let temp = TempDir::new().unwrap();
+    fs::write(temp.path().join(".run.lock"), "pid=1\n").unwrap();
+    let locked = RunRequest {
+        task_file: path(TASK),
+        config_file: path(CONFIG),
+        records_dir: temp.path().to_path_buf(),
+        model_script: Some(path(FIX)),
+    };
+    let outcome = run(&locked, &runner).expect("lock record");
+    assert_eq!(outcome.record.config.model.provider, "script");
+    assert_eq!(outcome.record.config.model.base_url, "script://");
+}
+
+#[test]
+fn an_extraction_failure_after_budget_exhaustion_still_writes_a_valid_record() {
+    let temp = TempDir::new().unwrap();
+    let mut runner = base_runner(Some(POST));
+    runner
+        .exec_script
+        .retain(|reply| reply.contains != "diff --full-index");
+    runner
+        .exec_script
+        .insert(0, FakeExec::status("diff --full-index", 128));
+    let outcome = run(
+        &request(
+            &temp,
+            BUDGET3,
+            "tasks/shipping-threshold/fixtures/agent-scripts/commit-twice.json",
+        ),
+        &runner,
+    )
+    .expect("an internal failure after a budget stop still writes a record");
+    assert_eq!(outcome.record.end_reason, EndReason::InternalError);
+    assert_eq!(
+        outcome.record.usage.exhausted, None,
+        "internal-error cannot carry a budget marker"
+    );
+    assert_eq!(
+        outcome.record.submission.commits.len(),
+        1,
+        "the confirmed commit stays factual: {:?}",
+        outcome.record.submission
+    );
+    assert!(outcome.record.candidate.is_none());
+    assert!(outcome
+        .record
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("budget")));
+    assert!(outcome.record.cleanup.verified);
+    assert_eq!(outcome.exit_code, 2);
+    assert_verifiable(&outcome.record, &outcome.record_dir);
+}
+
+#[test]
+fn a_candidate_patch_write_failure_cleans_up_and_records() {
+    let temp = TempDir::new().unwrap();
+    let runner = base_runner(Some(POST)).with_blocked_artifact("candidate.patch");
+    let outcome = run(&request(&temp, CONFIG, FIX), &runner)
+        .expect("a patch write failure still writes a record");
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.record.end_reason, EndReason::InternalError);
+    assert_eq!(
+        outcome.record.error.as_ref().map(|error| error.stage),
+        Some(Stage::Internal)
+    );
+    assert!(outcome.record.candidate.is_none());
+    assert!(outcome.record.grading.is_none());
+    assert_eq!(
+        outcome.record.submission.commits.len(),
+        1,
+        "the confirmed commit stays factual: {:?}",
+        outcome.record.submission
+    );
+    assert_eq!(
+        outcome.record.submission.absent_reason,
+        Some(AbsentReason::NoCommit)
+    );
+    assert!(
+        outcome.record.cleanup.attempted && outcome.record.cleanup.verified,
+        "the container must still be removed and verified: {:?}",
+        outcome.record.cleanup
+    );
+    assert!(outcome
+        .record
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("candidate patch could not be written")));
+    assert_verifiable(&outcome.record, &outcome.record_dir);
+}
+
+#[test]
 fn a_readiness_failure_records_no_tool_loop_time() {
     let temp = TempDir::new().unwrap();
     let runner = FakeRunner::failing(FakeFailure::Readiness).with_image(task_image());

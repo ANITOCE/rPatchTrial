@@ -1048,11 +1048,22 @@ fn validate_commit_unconfirmed(record: &RunRecord) -> std::result::Result<(), Re
             ));
         }
     }
+    let top_level_unconfirmed = record
+        .error
+        .as_ref()
+        .and_then(|error| error.code)
+        .is_some_and(|code| code == ErrorCode::CommitUnconfirmed);
     if record.submission.absent_reason != Some(AbsentReason::CommitUnconfirmed) {
         if !unconfirmed.is_empty() {
             return Err(fail(
                 rules::COMMIT_UNCONFIRMED,
                 "a commit-unconfirmed tool requires the matching absentReason",
+            ));
+        }
+        if top_level_unconfirmed {
+            return Err(fail(
+                rules::COMMIT_UNCONFIRMED,
+                "a top-level commit-unconfirmed requires the matching absentReason",
             ));
         }
         return Ok(());
