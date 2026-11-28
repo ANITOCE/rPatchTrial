@@ -795,6 +795,12 @@ fn verify_dir_checks_digests_anchors_and_candidate_bytes() {
         record.verify_dir(&dir).unwrap_err().rule,
         rules::TASK_SOURCE
     );
+
+    fs::write(dir.join("task.json"), &task_bytes).unwrap();
+    fs::remove_file(&task_file).unwrap();
+    record
+        .verify_dir(&dir)
+        .expect("recovery does not depend on the original task file");
 }
 
 #[test]

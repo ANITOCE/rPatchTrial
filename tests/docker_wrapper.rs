@@ -124,31 +124,134 @@ fn wrapper_controls_in_the_fixed_image() {
     assert_eq!(outcome.exit_code, Some(0));
     assert_eq!(outcome.interrupted, None);
 
-    let invalid = runner
-        .exec(
-            &container,
-            &[
-                "sh".to_string(),
-                "-c".to_string(),
-                r#"
-pg=$1
-[ -n "$pg" ] || exit 4
-case "$pg" in *[!0-9]*|0*) exit 4 ;; esac
-printf "LIVE 0\n"
-"#
-                .to_string(),
-                "stop-probe".to_string(),
-                "0".to_string(),
-            ],
-            Duration::from_secs(10),
-        )
-        .expect("probe command");
+    let probe = |pgid: &str| {
+        runner
+            .exec(
+                &container,
+                &[
+                    "sh".to_string(),
+                    "-c".to_string(),
+                    rpatchtrial::agent_tools::stop_probe_script().to_string(),
+                    "stop-probe".to_string(),
+                    pgid.to_string(),
+                ],
+                Duration::from_secs(10),
+            )
+            .expect("probe command")
+    };
+
+    let invalid = probe("0");
     println!(
         "invalid pgid: status={} stdout={:?}",
         invalid.status, invalid.stdout
     );
     assert_eq!(invalid.status, 4);
     assert!(!invalid.stdout.contains("LIVE"));
+
+    let live = runner
+        .exec(
+            &container,
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "setsid sh -c 'sleep 30' >/dev/null 2>&1 & echo $!".to_string(),
+            ],
+            Duration::from_secs(10),
+        )
+        .expect("spawn group");
+    let pgid = live.stdout.trim().to_string();
+    let mut live_report = probe(&pgid);
+    for _ in 0..10 {
+        if live_report.stdout.trim().starts_with("LIVE ") && live_report.stdout.trim() != "LIVE 0" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        live_report = probe(&pgid);
+    }
+    println!(
+        "live group: pgid={pgid} status={} stdout={:?}",
+        live_report.status, live_report.stdout
+    );
+    assert_eq!(live_report.status, 0);
+    assert!(
+        live_report.stdout.trim().starts_with("LIVE ") && live_report.stdout.trim() != "LIVE 0",
+        "{live_report:?}"
+    );
+
+    runner
+        .exec(
+            &container,
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "kill -KILL -\"$1\"".to_string(),
+                "sh".to_string(),
+                pgid.clone(),
+            ],
+            Duration::from_secs(10),
+        )
+        .expect("kill group");
+    let mut stopped = probe(&pgid);
+    for _ in 0..20 {
+        if stopped.stdout.trim() == "LIVE 0" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        stopped = probe(&pgid);
+    }
+    println!(
+        "stopped group: status={} stdout={:?}",
+        stopped.status, stopped.stdout
+    );
+    assert_eq!(stopped.status, 0);
+    assert_eq!(stopped.stdout.trim(), "LIVE 0");
+
+    let newline = runner
+        .exec(
+            &container,
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "setsid python3 -c 'import ctypes,time; ctypes.CDLL(None).prctl(15, ctypes.c_char_p(b\"a\\nb\"), 0, 0, 0); time.sleep(30)' >/dev/null 2>&1 & echo $!"
+                    .to_string(),
+            ],
+            Duration::from_secs(10),
+        )
+        .expect("spawn newline group");
+    let newline_pgid = newline.stdout.trim().to_string();
+    let mut newline_report = probe(&newline_pgid);
+    for _ in 0..10 {
+        if newline_report.stdout.trim().starts_with("LIVE ")
+            && newline_report.stdout.trim() != "LIVE 0"
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        newline_report = probe(&newline_pgid);
+    }
+    println!(
+        "newline comm: pgid={newline_pgid} status={} stdout={:?}",
+        newline_report.status, newline_report.stdout
+    );
+    assert_eq!(newline_report.status, 0);
+    assert!(
+        newline_report.stdout.trim().starts_with("LIVE ")
+            && newline_report.stdout.trim() != "LIVE 0",
+        "the complete-stat parser must see the live process: {newline_report:?}"
+    );
+    runner
+        .exec(
+            &container,
+            &[
+                "sh".to_string(),
+                "-c".to_string(),
+                "kill -KILL -\"$1\"".to_string(),
+                "sh".to_string(),
+                newline_pgid,
+            ],
+            Duration::from_secs(10),
+        )
+        .expect("kill newline group");
 
     runner.remove(&container).expect("remove container");
 }

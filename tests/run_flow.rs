@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use rpatchtrial::docker::{FakeExec, FakeRunner, ImageInspect, PLATFORM_LINUX_AMD64};
+use rpatchtrial::docker::{FakeExec, FakeFailure, FakeRunner, ImageInspect, PLATFORM_LINUX_AMD64};
 use rpatchtrial::error::{ErrorCode, Stage};
 use rpatchtrial::run::{run, RunRequest};
 use rpatchtrial::run_record::{AbsentReason, EndReason, Exhausted, RegradableReason};
@@ -57,6 +57,14 @@ fn patch() -> Vec<u8> {
 }
 
 fn base_runner(post_head: Option<&str>) -> FakeRunner {
+    base_runner_custom(post_head, Some(&patch()), 0)
+}
+
+fn base_runner_custom(
+    post_head: Option<&str>,
+    diff: Option<&[u8]>,
+    apply_status: i32,
+) -> FakeRunner {
     let mut runner = FakeRunner::ready()
         .with_image(task_image())
         .with_result_bytes(results_all_pass())
@@ -98,9 +106,10 @@ fn base_runner(post_head: Option<&str>) -> FakeRunner {
             .with_exec(FakeExec::status_once("status --porcelain", 0))
             .with_exec(FakeExec::stdout(
                 "diff --full-index",
-                String::from_utf8_lossy(&patch()).into_owned(),
+                diff.map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                    .unwrap_or_default(),
             ))
-            .with_exec(FakeExec::status("apply", 0))
+            .with_exec(FakeExec::status("apply", apply_status))
             .with_exec(FakeExec::stdout_once("rev-parse HEAD", format!("{PRE}\n")))
             .with_exec(FakeExec::stdout("status --porcelain", "M  shipping.py\0")),
         None => runner
@@ -422,4 +431,109 @@ fn run_record_is_written_even_when_grading_is_not_regradable() {
                 | Some(RegradableReason::SnapshotMissing)
         ));
     }
+}
+
+#[test]
+fn empty_diff_is_ended_without_a_candidate() {
+    let temp = TempDir::new().unwrap();
+    let runner = base_runner_custom(Some(POST), Some(b""), 0);
+    let outcome = run(&request(&temp, CONFIG, FIX), &runner).expect("run");
+    assert_eq!(outcome.exit_code, 3);
+    assert_eq!(outcome.record.end_reason, EndReason::EndedWithoutCandidate);
+    assert_eq!(
+        outcome.record.submission.absent_reason,
+        Some(AbsentReason::EmptyDiff)
+    );
+    assert!(outcome.record.candidate.is_none());
+    assert!(outcome.record.grading.is_none());
+}
+
+#[test]
+fn a_model_service_failure_records_its_stage_and_still_cleans_up() {
+    let temp = TempDir::new().unwrap();
+    let script = temp.path().join("unauthorized.json");
+    fs::write(
+        &script,
+        b"{\"schemaVersion\":1,\"steps\":[{\"respond\":{\"error\":{\"kind\":\"http\",\"status\":401,\"message\":\"denied\"}}}]}",
+    )
+    .unwrap();
+    let runner = FakeRunner::ready()
+        .with_image(task_image())
+        .with_exec(FakeExec::success("for c in"))
+        .with_exec(FakeExec::stdout_once("rev-parse HEAD", format!("{PRE}\n")));
+    let mut request = request(&temp, CONFIG, FIX);
+    request.model_script = Some(script);
+    let outcome = run(&request, &runner).expect("run");
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.record.end_reason, EndReason::ModelServiceError);
+    assert_eq!(
+        outcome.record.error.as_ref().map(|error| error.stage),
+        Some(Stage::ModelService)
+    );
+    assert_eq!(outcome.record.requests.len(), 1);
+    assert!(outcome.record.cleanup.verified);
+}
+
+#[test]
+fn a_patch_apply_failure_keeps_the_candidate_and_exits_one() {
+    let temp = TempDir::new().unwrap();
+    let runner = base_runner_custom(Some(POST), Some(&patch()), 1);
+    let outcome = run(&request(&temp, CONFIG, FIX), &runner).expect("run");
+    assert_eq!(outcome.exit_code, 1);
+    assert!(outcome.record.candidate.is_some());
+    let grading = outcome.record.grading.as_ref().expect("grading");
+    assert_eq!(
+        grading.outcome,
+        rpatchtrial::run_record::GradingOutcome::Failed
+    );
+    assert_eq!(grading.stage, Some(Stage::PatchApply));
+    assert!(grading.checks.iter().all(|check| !check.executed));
+}
+
+#[test]
+fn cleanup_failure_is_a_warning_not_a_verdict_change() {
+    let temp = TempDir::new().unwrap();
+    let mut runner = base_runner(Some(POST));
+    runner.failure = Some(FakeFailure::Cleanup);
+    let outcome = run(&request(&temp, CONFIG, FIX), &runner).expect("run");
+    assert_eq!(outcome.exit_code, 0);
+    assert!(outcome.record.cleanup.attempted);
+    assert_eq!(outcome.record.cleanup.container_removed, Some(false));
+    assert!(!outcome.record.cleanup.verified);
+    assert!(!outcome.record.warnings.is_empty());
+}
+
+#[test]
+fn a_readiness_failure_keeps_the_container_and_records_cleanup() {
+    let temp = TempDir::new().unwrap();
+    let runner = FakeRunner::failing(FakeFailure::Readiness).with_image(task_image());
+    let outcome = run(&request(&temp, CONFIG, FIX), &runner).expect("run");
+    assert_eq!(outcome.exit_code, 2);
+    assert_eq!(outcome.record.end_reason, EndReason::ToolEnvironmentFailure);
+    assert_eq!(
+        outcome.record.error.as_ref().map(|error| error.stage),
+        Some(Stage::Environment)
+    );
+    assert!(outcome.record.environment.container_id.is_some());
+    assert!(outcome.record.cleanup.attempted);
+    assert!(outcome.record.cleanup.verified);
+    assert!(outcome.record.requests.is_empty());
+}
+
+#[test]
+fn a_grading_error_keeps_the_candidate_and_exits_two() {
+    let temp = TempDir::new().unwrap();
+    let runner = base_runner(Some(POST)).with_result_bytes(
+        b"{\"id\":\"goal-5000\",\"status\":\"pass\",\"detail\":null}\n".to_vec(),
+    );
+    let outcome = run(&request(&temp, CONFIG, FIX), &runner).expect("run");
+    assert_eq!(outcome.exit_code, 2);
+    assert!(outcome.record.candidate.is_some());
+    let grading = outcome.record.grading.as_ref().expect("grading");
+    assert_eq!(
+        grading.outcome,
+        rpatchtrial::run_record::GradingOutcome::Error
+    );
+    assert_eq!(grading.stage, Some(Stage::GradingIncomplete));
+    assert!(grading.regradable);
 }

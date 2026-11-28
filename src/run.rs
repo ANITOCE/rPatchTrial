@@ -357,7 +357,8 @@ pub fn run(request: &RunRequest, runner: &dyn ContainerRunner) -> Result<RunOutc
         submission.absent_reason = None;
         match extract_candidate(runner, &container, &loaded.task, &last.sha) {
             Ok(patch) if patch.is_empty() => {
-                submission = Submission::none(AbsentReason::EmptyDiff);
+                submission.commit = None;
+                submission.absent_reason = Some(AbsentReason::EmptyDiff);
                 if end_reason == EndReason::Submitted {
                     end_reason = EndReason::EndedWithoutCandidate;
                 }

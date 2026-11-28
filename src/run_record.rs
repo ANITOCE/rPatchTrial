@@ -999,12 +999,6 @@ fn validate_commit_endpoints(record: &RunRecord) -> std::result::Result<(), Reco
                     "a missing candidate requires an absentReason and no commit",
                 ));
             }
-            if !submission.commits.is_empty() {
-                return Err(fail(
-                    rules::CANDIDATE,
-                    "a missing candidate cannot retain commits",
-                ));
-            }
         }
         (Some(candidate), submission) => {
             if submission.absent_reason.is_some() || submission.commit.is_none() {

@@ -370,6 +370,11 @@ done
 printf "LIVE %s\n" "$n"
 "#;
 
+/// The authoritative process-group probe script (T033 replay).
+pub fn stop_probe_script() -> &'static str {
+    STOP_PROBE
+}
+
 const OUTER_WRAPPER: &str = r#"
 rcfile=$1; donefile=$2; pgfile=$3; tofile=$4; statefile=$5; limit=$6; inner=$7; shift 7
 rm -f -- "$rcfile" "$donefile" "$pgfile" "$tofile" || exit 90
