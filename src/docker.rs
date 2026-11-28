@@ -426,6 +426,27 @@ pub trait ContainerRunner {
         path: &str,
     ) -> std::result::Result<Vec<u8>, CommandFailure>;
 
+    /// Writes contents to path as [RUNTIME_USER].
+    ///
+    /// docker cp would create the file as root, and --cap-drop ALL removes
+    /// CAP_CHOWN, so the bytes must arrive through the runtime user's stdin;
+    /// the write is verified with an in-container sha256sum.
+    ///
+    /// The default keeps deterministic test doubles compiling while the agent
+    /// tools land (T015); it never panics and always reports a real failure.
+    fn write_file(
+        &self,
+        _container: &ContainerId,
+        _path: &str,
+        _contents: &[u8],
+    ) -> std::result::Result<(), StageError> {
+        Err(StageError::new(
+            Stage::ToolEnvironment,
+            ErrorCode::ToolEnvironment,
+            "write_file not implemented",
+        ))
+    }
+
     fn remove(&self, container: &ContainerId) -> std::result::Result<(), CommandFailure>;
 }
 
