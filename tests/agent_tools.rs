@@ -5,7 +5,7 @@ use rpatchtrial::agent_tools::{
     ContainerToolExecutor, Interrupted, MarkerState, ToolError, ToolExecutor, WrapperDecision,
     WrapperVerdict,
 };
-use rpatchtrial::docker::{FakeExec, FakeRunner, WriteFileFailure};
+use rpatchtrial::docker::{FakeExec, FakeFailure, FakeRunner, WriteFileFailure};
 use rpatchtrial::error::{ErrorCode, Stage};
 use rpatchtrial::model::{ToolCall, ToolObservation};
 use rpatchtrial::run_config::parse_config;
@@ -751,4 +751,145 @@ fn a_timed_out_run_that_could_not_be_confirmed_never_reports_a_normal_exit() {
             contradiction: false
         }
     );
+}
+
+#[test]
+fn an_undeclared_argument_is_rejected_before_dispatch() {
+    let runner = FakeRunner::ready();
+    let mut tools = executor(&runner, config(1000, 1000, 30));
+    for (name, arguments) in [
+        ("run_tests", json!({"timeoutSeconds": 5})),
+        ("read_file", json!({"path": "a.txt", "offset": 2})),
+        (
+            "write_file",
+            json!({"path": "a.txt", "content": "x", "mode": "append"}),
+        ),
+        ("delete_file", json!({"path": "a.txt", "recursive": true})),
+        (
+            "commit",
+            json!({"message": "m", "paths": ["a.txt"], "amend": true}),
+        ),
+    ] {
+        let outcome = tools.execute(&call(name, arguments), deadline());
+        assert!(!outcome.ok, "{name} accepted an undeclared key");
+        assert_eq!(
+            outcome.error_code,
+            Some(ToolError::InvalidArguments),
+            "{name}"
+        );
+    }
+    assert!(
+        runner.exec_commands().is_empty(),
+        "a malformed call must not reach the container: {:?}",
+        runner.exec_commands()
+    );
+}
+
+#[test]
+fn a_docker_exec_failure_is_stop_unconfirmed_not_an_environment_error() {
+    // model-tools §3.5 row 2: a failing `docker exec` leaves the process group
+    // unknown, so the run must stop as `stop-unconfirmed`.
+    let runner = FakeRunner::failing(FakeFailure::Exec);
+    let mut tools = executor(&runner, config(1000, 1000, 30));
+    let outcome = tools.execute(&call("run_tests", json!({})), deadline());
+    assert_eq!(outcome.interrupted, Some(Interrupted::StopUnconfirmed));
+    assert!(!outcome.ok);
+    let fatal = outcome.fatal.expect("fatal");
+    assert_eq!(fatal.stage, Stage::ToolEnvironment);
+    assert_eq!(fatal.code, Some(ErrorCode::ToolEnvironment));
+}
+
+/// Drives the real entry point with scripted markers and a scripted probe.
+fn run_tests_with(markers: &str, probe: &str) -> rpatchtrial::agent_tools::ToolOutcome {
+    let runner = FakeRunner::ready()
+        .with_exec(FakeExec::success("for c in"))
+        .with_exec(FakeExec::stdout("runcmd", ""))
+        .with_exec(FakeExec::stdout_once("rc:", markers))
+        .with_exec(FakeExec::stdout("stop-probe", probe));
+    let mut tools = executor(&runner, config(1000, 1000, 30));
+    tools.execute(&call("run_tests", json!({})), deadline())
+}
+
+#[test]
+fn the_wrapper_entry_point_maps_every_unconfirmable_row_to_stop() {
+    // Rows 3, 7, 9, 10 and 11 of model-tools §3.5 reached through `execute`.
+    for (name, markers, probe) in [
+        (
+            "row 3: no .rc",
+            "rc:0:\ndone:0:\ntimeout:0\npgid:0:\n",
+            "LIVE 0\n",
+        ),
+        (
+            "row 7: returned but alive",
+            "rc:1:0\ndone:1:0\ntimeout:0\npgid:1:42\n",
+            "LIVE 2\n",
+        ),
+        (
+            "row 9: timer fired without 137",
+            "rc:1:0\ndone:0:\ntimeout:1\npgid:1:42\n",
+            "LIVE 0\n",
+        ),
+        (
+            "row 9: timer fired, invalid group",
+            "rc:1:137\ndone:0:\ntimeout:1\npgid:1:0\n",
+            "LIVE 0\n",
+        ),
+        (
+            "row 10: external stop",
+            "rc:1:0\ndone:0:\ntimeout:0\npgid:1:42\n",
+            "LIVE 0\n",
+        ),
+        (
+            "row 11: both markers",
+            "rc:1:137\ndone:1:0\ntimeout:1\npgid:1:42\n",
+            "LIVE 0\n",
+        ),
+        (
+            "row 3: corrupt completion marker",
+            "rc:1:0\ndone:1:\ntimeout:0\npgid:1:42\n",
+            "LIVE 0\n",
+        ),
+    ] {
+        let outcome = run_tests_with(markers, probe);
+        assert_eq!(
+            outcome.interrupted,
+            Some(Interrupted::StopUnconfirmed),
+            "{name} must not be reported as a normal exit: {outcome:?}"
+        );
+        assert!(!outcome.ok, "{name}");
+        assert_eq!(
+            outcome.fatal.as_ref().and_then(|error| error.code),
+            Some(ErrorCode::ToolEnvironment),
+            "{name}"
+        );
+    }
+    let contradiction = run_tests_with("rc:1:137\ndone:1:0\ntimeout:1\npgid:1:42\n", "LIVE 0\n");
+    assert!(
+        contradiction
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("arbitration")),
+        "row 11 must warn about the broken arbitration: {contradiction:?}"
+    );
+}
+
+#[test]
+fn the_write_tool_uses_the_agent_deadline() {
+    let runner =
+        FakeRunner::ready().with_exec(FakeExec::stdout("realpath", "/workspace/repo/a.txt\n"));
+    let mut tools = executor(&runner, config(1000, 1000, 30));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let outcome = tools.execute(
+        &call("write_file", json!({"path": "a.txt", "content": "hello"})),
+        deadline,
+    );
+    assert!(outcome.ok, "{outcome:?}");
+    let writes = runner.written_files();
+    assert_eq!(writes.len(), 1);
+    let budget = writes[0].timeout;
+    assert!(
+        budget <= Duration::from_secs(2),
+        "the write must use the agent deadline, not the 30 s tool cap: {budget:?}"
+    );
+    assert!(budget > Duration::from_millis(500), "{budget:?}");
 }

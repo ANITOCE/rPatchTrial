@@ -114,8 +114,9 @@ impl ContainerRunner for InspectingRunner {
         container: &ContainerId,
         path: &str,
         contents: &[u8],
+        timeout: std::time::Duration,
     ) -> Result<(), WriteFileFailure> {
-        self.inner.write_file(container, path, contents)
+        self.inner.write_file(container, path, contents, timeout)
     }
 
     fn container_exists(&self, container: &ContainerId) -> Result<bool, CommandFailure> {

@@ -370,6 +370,8 @@ pub enum WriteFileFailure {
 pub struct WriteCall {
     pub path: String,
     pub contents: Vec<u8>,
+    /// Deadline budget the caller allowed for the write.
+    pub timeout: Duration,
 }
 
 /// Full `docker exec -i` argument vector for a runtime-user write.
@@ -493,6 +495,7 @@ pub trait ContainerRunner {
         _container: &ContainerId,
         _path: &str,
         _contents: &[u8],
+        _timeout: Duration,
     ) -> std::result::Result<(), WriteFileFailure> {
         Err(WriteFileFailure::Environment(
             "write_file not implemented".to_string(),
@@ -668,6 +671,10 @@ pub struct FakeRunner {
     pub container_exists_after_remove: bool,
     /// Every [`ContainerRunner::copy_in`] request, in order.
     pub copied: Rc<RefCell<Vec<CopyInCall>>>,
+    /// Fault injection: when set, a directory with this name is created inside
+    /// the run directory as soon as the baseline bundle is copied, which makes
+    /// the host-side write of that artifact fail.
+    pub block_artifact: Option<String>,
 }
 
 /// One scripted [`ContainerRunner::exec`] reply.
@@ -753,6 +760,8 @@ pub enum FakeFailure {
     Copy,
     ResultRead,
     Cleanup,
+    /// Every `exec` fails the way a broken Docker transport does.
+    Exec,
 }
 
 impl FakeRunner {
@@ -774,6 +783,7 @@ impl FakeRunner {
             write_failure: None,
             container_exists_after_remove: false,
             copied: Rc::new(RefCell::new(Vec::new())),
+            block_artifact: None,
         }
     }
 
@@ -844,6 +854,13 @@ impl FakeRunner {
         self
     }
 
+    /// Fault injection: block the host-side write of `artifact` inside the run
+    /// directory that owns the next baseline bundle.
+    pub fn with_blocked_artifact(mut self, artifact: impl Into<String>) -> Self {
+        self.block_artifact = Some(artifact.into());
+        self
+    }
+
     /// Every recorded `write_file` request, in order.
     pub fn written_files(&self) -> Vec<WriteCall> {
         self.writes.borrow().clone()
@@ -862,6 +879,12 @@ impl FakeRunner {
     fn fake_exec(&self, command: &[String]) -> std::result::Result<ExecOutput, CommandFailure> {
         let joined = command.join(" ");
         self.exec_log.borrow_mut().push(joined.clone());
+        if self.failure == Some(FakeFailure::Exec) {
+            return Err(CommandFailure::Failed {
+                status: Some(1),
+                stderr: "exec transport failed".to_string(),
+            });
+        }
         let mut used = self.exec_used.borrow_mut();
         used.resize(self.exec_script.len(), false);
         let selected = self
@@ -982,6 +1005,12 @@ impl ContainerRunner for FakeRunner {
         dest: &str,
     ) -> std::result::Result<(), CommandFailure> {
         let is_dir = host.is_dir();
+        if let Some(artifact) = &self.block_artifact {
+            // `<run_dir>/.staging/baseline.bundle` -> `<run_dir>`
+            if let Some(run_dir) = host.parent().and_then(Path::parent) {
+                let _ = std::fs::create_dir_all(run_dir.join(artifact));
+            }
+        }
         self.copied.borrow_mut().push(CopyInCall {
             host: host.to_path_buf(),
             dest: dest.to_string(),
@@ -1037,10 +1066,12 @@ impl ContainerRunner for FakeRunner {
         _container: &ContainerId,
         path: &str,
         contents: &[u8],
+        timeout: Duration,
     ) -> std::result::Result<(), WriteFileFailure> {
         self.writes.borrow_mut().push(WriteCall {
             path: path.to_string(),
             contents: contents.to_vec(),
+            timeout,
         });
         match &self.write_failure {
             Some(failure) => Err(failure.clone()),
@@ -1472,12 +1503,19 @@ impl ContainerRunner for DockerCli {
         container: &ContainerId,
         path: &str,
         contents: &[u8],
+        timeout: Duration,
     ) -> std::result::Result<(), WriteFileFailure> {
+        // Both the second resolve and the write share one deadline so a slow
+        // daemon cannot spend more than the caller allowed.
+        let deadline = Instant::now() + timeout;
+        let first = deadline.saturating_duration_since(Instant::now());
+        if first.is_zero() {
+            return Err(WriteFileFailure::Environment(
+                "the write deadline had already expired".to_string(),
+            ));
+        }
         let resolved = self
-            .run_raw(
-                &self.exec_args(container, &realpath_command(path)),
-                PERMISSION_TIMEOUT,
-            )
+            .run_raw(&self.exec_args(container, &realpath_command(path)), first)
             .map_err(|failure| {
                 WriteFileFailure::Environment(format!(
                     "realpath failed: {}",
@@ -1492,8 +1530,14 @@ impl ContainerRunner for DockerCli {
             )));
         }
         let args = write_file_exec_args(&container.0, path);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(WriteFileFailure::Environment(
+                "the write deadline expired after the path check".to_string(),
+            ));
+        }
         let raw = self
-            .run_raw_with_stdin(&args, contents, PERMISSION_TIMEOUT)
+            .run_raw_with_stdin(&args, contents, remaining)
             .map_err(|failure| {
                 WriteFileFailure::Environment(format!(
                     "write failed: {}",

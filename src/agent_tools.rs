@@ -443,6 +443,11 @@ pub fn classify_wrapper(status: i32, markers: Option<&MarkerState>) -> WrapperDe
         if matches!(done, "126" | "127") {
             return WrapperDecision::CommandMissing(done.to_string());
         }
+        // A completion marker that is not an exit status is not evidence of a
+        // normal return; never invent an exit code from it.
+        if done.parse::<i32>().is_err() {
+            return WrapperDecision::Unfinished;
+        }
         return WrapperDecision::Returned {
             done: done.to_string(),
         };
@@ -709,10 +714,17 @@ impl ContainerToolExecutor<'_> {
             Ok(dest) => dest,
             Err(failure) => return self.step_outcome(input.clone(), failure),
         };
-        match self
-            .runner
-            .write_file(&self.container, &dest, content.as_bytes())
-        {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return self.budget_outcome(input.clone());
+        }
+        let cap = Duration::from_secs(self.config.limits.tool_timeout_seconds);
+        match self.runner.write_file(
+            &self.container,
+            &dest,
+            content.as_bytes(),
+            cap.min(remaining),
+        ) {
             Ok(()) => ToolOutcome::success(
                 input.clone(),
                 format!("wrote {} bytes to {}", content.len(), path),
@@ -824,10 +836,15 @@ impl ContainerToolExecutor<'_> {
                 return self.verdict_outcome(input.clone(), verdict);
             }
             Err(failure) => {
-                return self.environment_outcome(
-                    input.clone(),
-                    format!("test wrapper failed: {failure:?}"),
-                )
+                // Row 2: `docker exec` itself failed, so the group is unknown.
+                // Reporting an environment failure here would skip the
+                // `stop-unconfirmed` contract.
+                let verdict = resolve_wrapper(&WrapperDecision::HostFailure, None);
+                let mut outcome = self.verdict_outcome(input.clone(), verdict);
+                outcome
+                    .warnings
+                    .push(format!("test wrapper exec failed: {failure:?}"));
+                return outcome;
             }
         };
         let markers = if output.status == 0 {
@@ -905,12 +922,19 @@ impl ContainerToolExecutor<'_> {
         }
     }
 
-    fn probe_group(&self, pgid: Option<&str>, timeout: Duration) -> Option<bool> {
+    fn probe_group(&self, pgid: Option<&str>, budget: Duration) -> Option<bool> {
         let pgid = pgid?;
         if pgid.parse::<u64>().ok()? == 0 {
             return None;
         }
+        // The whole confirmation, including retries, must fit the cleanup
+        // budget instead of restarting it on every attempt.
+        let deadline = Instant::now() + budget;
         for attempt in 0..11 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
             let command = vec![
                 "sh".to_string(),
                 "-c".to_string(),
@@ -918,7 +942,7 @@ impl ContainerToolExecutor<'_> {
                 "stop-probe".to_string(),
                 pgid.to_string(),
             ];
-            match self.runner.exec(&self.container, &command, timeout) {
+            match self.runner.exec(&self.container, &command, remaining) {
                 Ok(output) if output.status == 0 => {
                     let stdout = output.stdout.trim();
                     if stdout == "LIVE 0" {
@@ -926,6 +950,11 @@ impl ContainerToolExecutor<'_> {
                     }
                     if stdout.starts_with("LIVE ") {
                         if attempt < 10 {
+                            if deadline.saturating_duration_since(Instant::now())
+                                <= Duration::from_millis(100)
+                            {
+                                return Some(false);
+                            }
                             std::thread::sleep(Duration::from_millis(100));
                             continue;
                         }
@@ -935,6 +964,11 @@ impl ContainerToolExecutor<'_> {
                 }
                 Ok(output) if output.status == 5 => {
                     if attempt < 10 {
+                        if deadline.saturating_duration_since(Instant::now())
+                            <= Duration::from_millis(100)
+                        {
+                            return None;
+                        }
                         std::thread::sleep(Duration::from_millis(100));
                         continue;
                     }
@@ -1242,13 +1276,39 @@ impl ContainerToolExecutor<'_> {
 impl ToolExecutor for ContainerToolExecutor<'_> {
     fn execute(&mut self, call: &ToolCall, deadline: Instant) -> ToolOutcome {
         self.seq += 1;
+        let limit = self.config.limits.max_tool_output_bytes as usize;
+        let Some(allowed) = allowed_arguments(&call.name) else {
+            let input: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+            let outcome = ToolOutcome::failure(
+                input,
+                ToolError::UnknownTool,
+                format!("unknown tool {:?}", call.name),
+            );
+            self.last = Some(outcome.observation());
+            return finish(outcome, limit);
+        };
         let input = match parse_object(call) {
             Ok(input) => input,
             Err(outcome) => {
                 self.last = Some(outcome.observation());
-                return finish(outcome, self.config.limits.max_tool_output_bytes as usize);
+                return finish(outcome, limit);
             }
         };
+        // Every tool declares `additionalProperties:false`; an undeclared key is
+        // a malformed call, not something to ignore.
+        let unknown_key = input
+            .as_object()
+            .and_then(|object| object.keys().find(|key| !allowed.contains(&key.as_str())))
+            .cloned();
+        if let Some(key) = unknown_key {
+            let outcome = ToolOutcome::failure(
+                input,
+                ToolError::InvalidArguments,
+                format!("unknown argument {key:?} for {:?}", call.name),
+            );
+            self.last = Some(outcome.observation());
+            return finish(outcome, limit);
+        }
         let outcome = match call.name.as_str() {
             "read_file" => self.read_file(&input, deadline),
             "write_file" => self.write_file(&input, deadline),
@@ -1261,7 +1321,6 @@ impl ToolExecutor for ContainerToolExecutor<'_> {
                 format!("unknown tool {other:?}"),
             ),
         };
-        let limit = self.config.limits.max_tool_output_bytes as usize;
         let outcome = finish(outcome, limit);
         self.last = Some(outcome.observation());
         outcome
@@ -1269,6 +1328,17 @@ impl ToolExecutor for ContainerToolExecutor<'_> {
 
     fn last_observation(&self) -> Option<ToolObservation> {
         self.last.clone()
+    }
+}
+
+/// Argument keys each tool declares in `model-tools.md` §3.
+fn allowed_arguments(name: &str) -> Option<&'static [&'static str]> {
+    match name {
+        "read_file" | "delete_file" => Some(&["path"]),
+        "write_file" => Some(&["path", "content"]),
+        "run_tests" => Some(&[]),
+        "commit" => Some(&["message", "paths"]),
+        _ => None,
     }
 }
 

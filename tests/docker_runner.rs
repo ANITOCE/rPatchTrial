@@ -512,6 +512,7 @@ fn fake_write_file_records_bytes_and_succeeds() {
             &ContainerId("c1".into()),
             "/workspace/repo/notes.txt",
             b"hello",
+            Duration::from_secs(5),
         )
         .expect("fake write succeeds");
     let writes = runner.written_files();
@@ -527,7 +528,12 @@ fn fake_write_file_failures_map_to_stable_codes() {
         actual: digest('b'),
     });
     assert!(matches!(
-        verify.write_file(&ContainerId("c1".into()), "/workspace/repo/a", b"x"),
+        verify.write_file(
+            &ContainerId("c1".into()),
+            "/workspace/repo/a",
+            b"x",
+            Duration::from_secs(5),
+        ),
         Err(docker::WriteFileFailure::VerifyFailed { .. })
     ));
 
@@ -535,7 +541,12 @@ fn fake_write_file_failures_map_to_stable_codes() {
         docker::WriteFileFailure::PathOutsideWorkspace("escaped".to_string()),
     );
     assert!(matches!(
-        outside.write_file(&ContainerId("c1".into()), "/workspace/repo/a", b"x"),
+        outside.write_file(
+            &ContainerId("c1".into()),
+            "/workspace/repo/a",
+            b"x",
+            Duration::from_secs(5),
+        ),
         Err(docker::WriteFileFailure::PathOutsideWorkspace(_))
     ));
 
@@ -543,7 +554,12 @@ fn fake_write_file_failures_map_to_stable_codes() {
         docker::WriteFileFailure::Environment("no shell".to_string()),
     );
     assert!(matches!(
-        environment.write_file(&ContainerId("c1".into()), "/workspace/repo/a", b"x"),
+        environment.write_file(
+            &ContainerId("c1".into()),
+            "/workspace/repo/a",
+            b"x",
+            Duration::from_secs(5),
+        ),
         Err(docker::WriteFileFailure::Environment(_))
     ));
 }
