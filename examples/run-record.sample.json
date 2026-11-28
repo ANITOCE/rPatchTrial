@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "runId": "20261128T172407Z-shipping-threshold-6074d6",
+  "runId": "20261128T181054Z-shipping-threshold-a4961f",
   "kind": "run",
-  "createdAt": "2026-11-28T17:24:07Z",
+  "createdAt": "2026-11-28T18:10:54Z",
   "taskSource": {
     "file": "C:/workspace/tasks/shipping-threshold/task.json",
     "baseDir": "C:/workspace/tasks/shipping-threshold",
@@ -49,22 +49,22 @@
   },
   "usage": {
     "requestsUsed": 7,
-    "wallClockMs": 4570,
+    "wallClockMs": 4537,
     "exhausted": null
   },
   "endReason": "submitted",
   "submission": {
-    "commit": "c880f13b551892e6b8082b51b6bb4498aaa44ab1",
+    "commit": "d0252212d824e4123c1cc06eafa9232e67e6934f",
     "commits": [
       {
         "toolSeq": 6,
-        "sha": "c880f13b551892e6b8082b51b6bb4498aaa44ab1"
+        "sha": "d0252212d824e4123c1cc06eafa9232e67e6934f"
       }
     ],
     "absentReason": null
   },
   "candidate": {
-    "commit": "c880f13b551892e6b8082b51b6bb4498aaa44ab1",
+    "commit": "d0252212d824e4123c1cc06eafa9232e67e6934f",
     "path": "candidate.patch",
     "sha256": "sha256:62e9a7274bbd290b90f2e581f4b53a8a6591bef9d1252332a1951d5fcf733a14",
     "bytes": 503
@@ -73,7 +73,7 @@
     {
       "index": 1,
       "turn": 1,
-      "startedAt": "2026-11-28T17:24:11Z",
+      "startedAt": "2026-11-28T18:10:58Z",
       "durationMs": 0,
       "status": "ok",
       "httpStatus": 200,
@@ -95,7 +95,7 @@
     {
       "index": 2,
       "turn": 2,
-      "startedAt": "2026-11-28T17:24:11Z",
+      "startedAt": "2026-11-28T18:10:58Z",
       "durationMs": 0,
       "status": "ok",
       "httpStatus": 200,
@@ -123,7 +123,7 @@
     {
       "index": 3,
       "turn": 3,
-      "startedAt": "2026-11-28T17:24:12Z",
+      "startedAt": "2026-11-28T18:10:58Z",
       "durationMs": 0,
       "status": "ok",
       "httpStatus": 200,
@@ -156,8 +156,8 @@
     {
       "index": 4,
       "turn": 4,
-      "startedAt": "2026-11-28T17:24:12Z",
-      "durationMs": 2,
+      "startedAt": "2026-11-28T18:10:59Z",
+      "durationMs": 0,
       "status": "ok",
       "httpStatus": 200,
       "budgetClamped": false,
@@ -194,7 +194,7 @@
     {
       "index": 5,
       "turn": 5,
-      "startedAt": "2026-11-28T17:24:13Z",
+      "startedAt": "2026-11-28T18:11:00Z",
       "durationMs": 0,
       "status": "ok",
       "httpStatus": 200,
@@ -237,7 +237,7 @@
     {
       "index": 6,
       "turn": 6,
-      "startedAt": "2026-11-28T17:24:14Z",
+      "startedAt": "2026-11-28T18:11:00Z",
       "durationMs": 0,
       "status": "ok",
       "httpStatus": 200,
@@ -285,13 +285,13 @@
     {
       "index": 7,
       "turn": 7,
-      "startedAt": "2026-11-28T17:24:15Z",
+      "startedAt": "2026-11-28T18:11:02Z",
       "durationMs": 0,
       "status": "ok",
       "httpStatus": 200,
       "budgetClamped": false,
-      "inputDigest": "sha256:9e56d2cf4a8659466c286702ab1602cd6d200e12ea13b9cc2c60dba5cbcf285d",
-      "feedbackDigest": "sha256:96c88d2e39976ae8c0dfaa91421d9ecd890f07dfaf1b92559f24e1a1a4f2c11f",
+      "inputDigest": "sha256:b2936d2a4d0dcdd71e7c5f3d9328bba5308a3a08a9fbeeeab9f7a3c6504206bb",
+      "feedbackDigest": "sha256:4eab23826e2acc2f61cd3a4b47d3cce51e4a07aace69cc66c749bed1c7c148cb",
       "feedback": [
         {
           "toolSeq": 1,
@@ -321,7 +321,7 @@
         {
           "toolSeq": 6,
           "callId": "call-6-1",
-          "outputSha256": "sha256:44182dd0772d18b16ed8c3836690364aa3cdba47cf394fd6bf7d6fd573ecdf41"
+          "outputSha256": "sha256:1046b71e8b0c41086b82d3b8f507e63893f5752d41b7755d99ceab36293ebffa"
         }
       ],
       "finishReason": null,
@@ -347,8 +347,8 @@
       "outputSha256": "sha256:a0a2c6a4d6688498a3da6b67be01b0f1247e8da6db3beefa3b1986609b7df75b",
       "outputTruncated": false,
       "interrupted": null,
-      "startedAt": "2026-11-28T17:24:11Z",
-      "durationMs": 413
+      "startedAt": "2026-11-28T18:10:58Z",
+      "durationMs": 411
     },
     {
       "seq": 2,
@@ -366,8 +366,8 @@
       "outputSha256": "sha256:cec215172796225a68b1a80e7d64936fd50917e7d4c947a8c532ab2226b7b214",
       "outputTruncated": false,
       "interrupted": null,
-      "startedAt": "2026-11-28T17:24:11Z",
-      "durationMs": 417
+      "startedAt": "2026-11-28T18:10:58Z",
+      "durationMs": 412
     },
     {
       "seq": 3,
@@ -383,8 +383,8 @@
       "outputSha256": "sha256:23073ea4c32c225bc5f3dd5c45e810ce57dd83bba7bcba1d250651f7602163bb",
       "outputTruncated": false,
       "interrupted": null,
-      "startedAt": "2026-11-28T17:24:12Z",
-      "durationMs": 738
+      "startedAt": "2026-11-28T18:10:58Z",
+      "durationMs": 727
     },
     {
       "seq": 4,
@@ -403,8 +403,8 @@
       "outputSha256": "sha256:025510b7a539734159652c892c7259e60242ab64d667e6a2fa16ade52471c58d",
       "outputTruncated": false,
       "interrupted": null,
-      "startedAt": "2026-11-28T17:24:12Z",
-      "durationMs": 624
+      "startedAt": "2026-11-28T18:10:59Z",
+      "durationMs": 614
     },
     {
       "seq": 5,
@@ -420,8 +420,8 @@
       "outputSha256": "sha256:01de2c27dd0b523273d0cbb53b7ec786569c81f21ef039c3ec6881d65e0a56dc",
       "outputTruncated": false,
       "interrupted": null,
-      "startedAt": "2026-11-28T17:24:13Z",
-      "durationMs": 719
+      "startedAt": "2026-11-28T18:11:00Z",
+      "durationMs": 722
     },
     {
       "seq": 6,
@@ -436,14 +436,14 @@
         ]
       },
       "ok": true,
-      "commitSha": "c880f13b551892e6b8082b51b6bb4498aaa44ab1",
+      "commitSha": "d0252212d824e4123c1cc06eafa9232e67e6934f",
       "errorCode": null,
-      "output": "{\"commitSha\":\"c880f13b551892e6b8082b51b6bb4498aaa44ab1\",\"errorCode\":null,\"ok\":true,\"output\":\"committed c880f13b551892e6b8082b51b6bb4498aaa44ab1 (shipping.py)\",\"truncated\":false}",
-      "outputSha256": "sha256:44182dd0772d18b16ed8c3836690364aa3cdba47cf394fd6bf7d6fd573ecdf41",
+      "output": "{\"commitSha\":\"d0252212d824e4123c1cc06eafa9232e67e6934f\",\"errorCode\":null,\"ok\":true,\"output\":\"committed d0252212d824e4123c1cc06eafa9232e67e6934f (shipping.py)\",\"truncated\":false}",
+      "outputSha256": "sha256:1046b71e8b0c41086b82d3b8f507e63893f5752d41b7755d99ceab36293ebffa",
       "outputTruncated": false,
       "interrupted": null,
-      "startedAt": "2026-11-28T17:24:14Z",
-      "durationMs": 1642
+      "startedAt": "2026-11-28T18:11:00Z",
+      "durationMs": 1641
     }
   ],
   "environment": {
@@ -452,12 +452,12 @@
     "dockerServerVersion": "29.1.2",
     "imageId": "sha256:867f1d1162913c401378a8504fb17fe2032c760dc316448766f150a130204aad",
     "imagePlatform": "linux/amd64",
-    "containerId": "b422c193d35391f8bf103c654c9082e0b05050140948c76cf5d386b571465410",
+    "containerId": "5e4ac63a4d200931de978ac43d19596cd4bee04a0e5995c6164d197f7860762e",
     "baselineSha": "c1ee7f8237998c7008d629ca991e26b7b22b71b5"
   },
   "grading": {
-    "recordId": "20261128T172416Z-shipping-threshold-c07c22",
-    "recordDir": "C:/workspace/runs/20261128T172416Z-shipping-threshold-c07c22",
+    "recordId": "20261128T181103Z-shipping-threshold-285c44",
+    "recordDir": "C:/workspace/runs/20261128T181103Z-shipping-threshold-285c44",
     "attempted": true,
     "outcome": "passed",
     "stage": null,
@@ -489,17 +489,17 @@
     "message": null
   },
   "timing": {
-    "startedAt": "2026-11-28T17:24:07Z",
-    "finishedAt": "2026-11-28T17:24:22Z",
-    "durationMs": 14847
+    "startedAt": "2026-11-28T18:10:54Z",
+    "finishedAt": "2026-11-28T18:11:09Z",
+    "durationMs": 14709
   },
   "artifacts": {
-    "dir": "C:/workspace/runs/20261128T172407Z-shipping-threshold-6074d6",
+    "dir": "C:/workspace/runs/20261128T181054Z-shipping-threshold-a4961f",
     "task": "task.json",
     "taskAnchored": "task.anchored.json",
     "config": "config.json",
     "candidate": "candidate.patch",
-    "gradingRecordDir": "C:/workspace/runs/20261128T172416Z-shipping-threshold-c07c22"
+    "gradingRecordDir": "C:/workspace/runs/20261128T181103Z-shipping-threshold-285c44"
   },
   "warnings": []
 }
