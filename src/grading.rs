@@ -837,6 +837,18 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
         }
     };
 
+    grade_loaded_locked(request, &loaded, runner, created_at, started_at, started)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grade_loaded_locked(
+    request: &GradeRequest,
+    loaded: &task::LoadedTask,
+    runner: &dyn ContainerRunner,
+    created_at: String,
+    started_at: SystemTime,
+    started: Instant,
+) -> Result<GradeOutcome> {
     let task = loaded.task.clone();
     let effective_timeout = request
         .timeout_seconds
@@ -949,6 +961,36 @@ pub fn grade(request: &GradeRequest, runner: &dyn ContainerRunner) -> Result<Gra
         started,
         runner,
     )
+}
+
+/// Grades bytes that were already read, parsed and validated.
+///
+/// The run orchestrator passes the `LoadedTask` captured at startup so the
+/// original task file is never read again during grading.
+pub(crate) fn grade_with_loaded(
+    request: &GradeRequest,
+    loaded: &task::LoadedTask,
+    runner: &dyn ContainerRunner,
+) -> Result<GradeOutcome> {
+    let started_at = SystemTime::now();
+    let started = Instant::now();
+    let created_at = ids::format_utc(started_at);
+    let _lock = match record::lock_record_dir(&request.records_dir) {
+        Ok(lock) => lock,
+        Err(error) if error.code == Some(ErrorCode::RecordLockConflict) => {
+            return lock_conflict_outcome(
+                &request.records_dir,
+                RecordKind::Grade,
+                None,
+                &error,
+                created_at,
+                started_at,
+                started,
+            );
+        }
+        Err(error) => return Err(error),
+    };
+    grade_loaded_locked(request, loaded, runner, created_at, started_at, started)
 }
 
 struct GradingRun<'a> {
@@ -1544,7 +1586,7 @@ fn copy_inputs(
     Ok(())
 }
 
-fn checkout_baseline(
+pub(crate) fn checkout_baseline(
     runner: &dyn ContainerRunner,
     container: &ContainerId,
     task: &TaskRecord,

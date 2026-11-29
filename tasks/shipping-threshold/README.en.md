@@ -99,6 +99,22 @@ cargo run -- grade --task tasks/shipping-threshold/fixtures/task.malformed.json 
 
 ## 7. Related documents
 
-- [Usage](../../docs/usage.en.md): arguments, exit codes, error codes and record fields for `grade`, `regrade` and `task validate`.
+- [Usage](../../docs/usage.en.md): arguments, exit codes, error codes and record fields for `run`, `grade`, `regrade` and `task validate`.
 - [Failure fixtures](fixtures/README.en.md): valid preconditions, target stages and codes for every fixture.
 - [Desensitized grade-record sample](../../examples/grade-record.sample.json): a passing reference-patch record.
+
+## 8. Agent run, regrade and recovery
+
+`run` starts a scripted (or real) model on the fixed baseline, completes read/edit/test and an explicit commit, and hands the candidate patch to the same grader. The sample configuration is [`run-config.example.json`](run-config.example.json); scripted models live in [`fixtures/agent-scripts/`](fixtures/agent-scripts/).
+
+```powershell
+cargo run -- run --task tasks/shipping-threshold/task.json `
+  --config tasks/shipping-threshold/run-config.example.json `
+  --model-script tasks/shipping-threshold/fixtures/agent-scripts/fix-and-commit.json --json
+```
+
+Expected exit `0`: `fix-and-commit.json` reads the failing `5000`-cent test, edits `shipping.py`, retests successfully and commits `shipping.py`; grading `goal-5000`, `regression-4999` and `regression-5001` all pass, with `grading.regradable=true`.
+
+Failure and budget scenarios use `fixtures/run-config.budget3.json`, `fixtures/run-config.wallclock1.json`, `fixtures/run-config.missing-test-command.json`, `fixtures/run-config.thinking-enabled.json`, plus `no-commit.json`, `budget-exhausted.json` and `slow.json`. Isolation uses `fixtures/task.probe-checks.json` with `isolation-first.json`/`isolation-second.json`: the first run writes and reads back a marker, and the grading-side `PROBE` line reports no hits; the second run ends with a stable `not-found` and no candidate.
+
+Regrade a regradable run by the exact `grading.recordId`; for a non-regradable run (including a grade lock conflict), re-grade with the run directory's `task.anchored.json` and `candidate.patch`. Before recovery, verify the `task.json` digest, the three absolute anchors and the candidate size/digest. Commands and ordering are in [usage section 10](../../docs/usage.en.md#10-rpatchtrial-run-phase-02).

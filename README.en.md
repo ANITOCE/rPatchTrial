@@ -7,7 +7,8 @@ rPatchTrial measures how well code agents fix bugs by using fixed defect tasks a
 ## Current scope
 
 - Delivered (Phase 01): the fixed `shipping-threshold` task, the `grade`/`regrade`/`task validate` CLI entries, reference and wrong-candidate calibration, failure fixtures, grade records and regrade.
-- Next (Phase 02): a real model agent loop, execution containers, full run records and SWE-bench integration.
+- Next (Phase 02): a real model agent loop, execution containers and full run records.
+- Later iterations: official SWE-bench integration, additional model providers and batch orchestration.
 
 ## Prerequisites
 
@@ -29,6 +30,7 @@ The unmodified baseline exits `1`; the reference patch exits `0`. Each run write
 
 ## Documentation
 
+- [Development guide](docs/plan/first-mvp-guide.en.md): roadmap, phase status and acceptance criteria ([中文](docs/plan/first-mvp-guide.md)).
 - [Usage](docs/usage.en.md): arguments, exit codes, error codes and record fields for `grade`, `regrade` and `task validate` ([中文](docs/usage.md)).
 - [Task description](tasks/shipping-threshold/README.en.md): problem, fixed inputs, the three checks, reference/wrong patches and reproduction commands ([中文](tasks/shipping-threshold/README.md)).
 - [Problem statement](tasks/shipping-threshold/problem.md).

@@ -13,9 +13,12 @@ fn stages_of(code: ErrorCode) -> Vec<Stage> {
 #[test]
 fn stage_spellings_match_contract() {
     let expected = [
+        (Stage::AgentInput, "agent-input"),
         (Stage::TaskInput, "task-input"),
         (Stage::PatchScope, "patch-scope"),
         (Stage::PatchApply, "patch-apply"),
+        (Stage::ModelService, "model-service"),
+        (Stage::ToolEnvironment, "tool-environment"),
         (Stage::Environment, "environment"),
         (Stage::GradingTimeout, "grading-timeout"),
         (Stage::GradingIncomplete, "grading-incomplete"),
@@ -68,6 +71,24 @@ fn stage_code_tables_match_contract() {
             ErrorCode::MaterialsMissing,
             ErrorCode::AnchorInvalid,
         ]
+    );
+    assert_eq!(
+        codes_of(Stage::AgentInput),
+        vec![ErrorCode::RunConfigParse, ErrorCode::RunConfigSchema]
+    );
+    assert_eq!(
+        codes_of(Stage::ModelService),
+        vec![
+            ErrorCode::ModelUnavailable,
+            ErrorCode::ModelAuth,
+            ErrorCode::ModelQuota,
+            ErrorCode::ModelRateLimited,
+            ErrorCode::ModelResponse,
+        ]
+    );
+    assert_eq!(
+        codes_of(Stage::ToolEnvironment),
+        vec![ErrorCode::ToolEnvironment]
     );
     assert_eq!(codes_of(Stage::PatchScope), vec![ErrorCode::PathNotAllowed]);
     assert_eq!(
@@ -122,13 +143,26 @@ fn stage_code_tables_match_contract() {
     );
     assert_eq!(
         codes_of(Stage::Internal),
-        vec![ErrorCode::RecordLockConflict, ErrorCode::Internal]
+        vec![
+            ErrorCode::RecordLockConflict,
+            ErrorCode::Internal,
+            ErrorCode::CommitUnconfirmed
+        ]
     );
 }
 
 #[test]
 fn error_code_spellings_and_round_trip() {
     let expected = [
+        "run-config-parse",
+        "run-config-schema",
+        "model-unavailable",
+        "model-auth",
+        "model-quota",
+        "model-rate-limited",
+        "model-response",
+        "tool-environment",
+        "commit-unconfirmed",
         "task-parse",
         "task-schema",
         "task-unreadable",
@@ -238,6 +272,10 @@ fn code_stage_membership_matches_contract() {
     assert_eq!(stages_of(ErrorCode::Internal), vec![Stage::Internal]);
     assert_eq!(
         stages_of(ErrorCode::RecordLockConflict),
+        vec![Stage::Internal]
+    );
+    assert_eq!(
+        stages_of(ErrorCode::CommitUnconfirmed),
         vec![Stage::Internal]
     );
 

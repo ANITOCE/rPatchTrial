@@ -12,7 +12,7 @@
 //!   seconds); the grading command uses the task/CLI timeout.
 
 use std::cell::RefCell;
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -354,6 +354,67 @@ pub struct ExecOutput {
     pub stderr: String,
 }
 
+/// Failure of a runtime-user file write, mapped to the stable tool codes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteFileFailure {
+    /// The container-side `realpath` escaped `/workspace/repo`.
+    PathOutsideWorkspace(String),
+    /// The container-side `sha256sum` disagreed with the host digest.
+    VerifyFailed { expected: String, actual: String },
+    /// The write command itself could not run.
+    Environment(String),
+    /// The write did not finish inside the deadline the caller allowed.
+    TimedOut,
+}
+
+/// One recorded `write_file` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteCall {
+    pub path: String,
+    pub contents: Vec<u8>,
+    /// Deadline budget the caller allowed for the write.
+    pub timeout: Duration,
+}
+
+/// Full `docker exec -i` argument vector for a runtime-user write.
+pub fn write_file_exec_args(container_id: &str, dest: &str) -> Vec<String> {
+    let mut args = vec![
+        "exec".to_string(),
+        "-i".to_string(),
+        "-u".to_string(),
+        RUNTIME_USER.to_string(),
+        container_id.to_string(),
+    ];
+    args.extend(write_file_command(dest));
+    args
+}
+
+/// Command that resolves `dest` as the runtime user before writing.
+pub fn realpath_command(dest: &str) -> Vec<String> {
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "realpath -m -- \"$1\"".to_string(),
+        "sh".to_string(),
+        dest.to_string(),
+    ]
+}
+
+/// Command that writes stdin to `dest` as the runtime user and prints the
+/// resulting `sha256sum`. It deliberately avoids `chown` and never relies on
+/// a capability removed by `--cap-drop ALL`.
+pub fn write_file_command(dest: &str) -> Vec<String> {
+    vec![
+        "sh".to_string(),
+        "-c".to_string(),
+        "set -e; d=$(dirname -- \"$1\"); mkdir -p -- \"$d\"; umask 022; \
+         cat > \"$1\"; sha256sum -- \"$1\""
+            .to_string(),
+        "sh".to_string(),
+        dest.to_string(),
+    ]
+}
+
 /// Docker identity recorded with container-based stages.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DockerEnvironment {
@@ -425,6 +486,35 @@ pub trait ContainerRunner {
         container: &ContainerId,
         path: &str,
     ) -> std::result::Result<Vec<u8>, CommandFailure>;
+
+    /// Writes contents to path as [RUNTIME_USER].
+    ///
+    /// `docker cp` would create the file as root, and `--cap-drop ALL`
+    /// removes `CAP_CHOWN`, so the bytes must arrive through the runtime
+    /// user's stdin; the write is verified with an in-container `sha256sum`.
+    fn write_file(
+        &self,
+        _container: &ContainerId,
+        _path: &str,
+        _contents: &[u8],
+        _timeout: Duration,
+    ) -> std::result::Result<(), WriteFileFailure> {
+        Err(WriteFileFailure::Environment(
+            "write_file not implemented".to_string(),
+        ))
+    }
+
+    /// Reports whether the container still exists.
+    ///
+    /// Only an explicit "no such container" answer becomes `Ok(false)`;
+    /// daemon and transport failures stay errors so cleanup can never be
+    /// claimed without evidence.
+    fn container_exists(
+        &self,
+        _container: &ContainerId,
+    ) -> std::result::Result<bool, CommandFailure> {
+        Ok(false)
+    }
 
     fn remove(&self, container: &ContainerId) -> std::result::Result<(), CommandFailure>;
 }
@@ -571,8 +661,22 @@ pub struct FakeRunner {
     pub result_bytes: Vec<u8>,
     /// Replies for [`ContainerRunner::exec`], matched on the joined command.
     pub exec_script: Vec<FakeExec>,
+    /// Which scripted replies were already consumed.
+    pub exec_used: Rc<RefCell<Vec<bool>>>,
+    /// Every joined `exec` command, in order.
+    pub exec_log: Rc<RefCell<Vec<String>>>,
+    /// Every [`ContainerRunner::write_file`] request, in order.
+    pub writes: Rc<RefCell<Vec<WriteCall>>>,
+    /// When set, [`ContainerRunner::write_file`] fails this way.
+    pub write_failure: Option<WriteFileFailure>,
+    /// Whether the container still exists after `remove`.
+    pub container_exists_after_remove: bool,
     /// Every [`ContainerRunner::copy_in`] request, in order.
     pub copied: Rc<RefCell<Vec<CopyInCall>>>,
+    /// Fault injection: when set, a directory with this name is created inside
+    /// the run directory as soon as the baseline bundle is copied, which makes
+    /// the host-side write of that artifact fail.
+    pub block_artifact: Option<String>,
 }
 
 /// One scripted [`ContainerRunner::exec`] reply.
@@ -586,6 +690,8 @@ pub struct FakeExec {
     pub stdout: String,
     pub stderr: String,
     pub timed_out: bool,
+    /// A once reply is consumed after its first match.
+    pub once: bool,
 }
 
 impl FakeExec {
@@ -597,6 +703,7 @@ impl FakeExec {
             stdout: String::new(),
             stderr: String::new(),
             timed_out: false,
+            once: false,
         }
     }
 
@@ -616,12 +723,47 @@ impl FakeExec {
         }
     }
 
+    /// Exit with `status` while still writing `stdout`, consumed after the
+    /// first match. Used to model a command that fails after printing.
+    pub fn failing_stdout_once(
+        contains: impl Into<String>,
+        stdout: impl Into<String>,
+        status: i32,
+    ) -> Self {
+        Self {
+            status,
+            ..Self::stdout(contains, stdout)
+        }
+        .once()
+    }
+
     /// Command exceeded its deadline and was killed.
     pub fn timed_out(contains: impl Into<String>) -> Self {
         Self {
             timed_out: true,
             ..Self::success(contains)
         }
+    }
+
+    /// Consumes this reply after the first match.
+    pub fn once(mut self) -> Self {
+        self.once = true;
+        self
+    }
+
+    /// Exit 0 with `stdout`, consumed after the first match.
+    pub fn stdout_once(contains: impl Into<String>, stdout: impl Into<String>) -> Self {
+        Self::stdout(contains, stdout).once()
+    }
+
+    /// Exit with `status`, consumed after the first match.
+    pub fn status_once(contains: impl Into<String>, status: i32) -> Self {
+        Self::status(contains, status).once()
+    }
+
+    /// Time out, consumed after the first match.
+    pub fn timed_out_once(contains: impl Into<String>) -> Self {
+        Self::timed_out(contains).once()
     }
 }
 
@@ -634,6 +776,8 @@ pub enum FakeFailure {
     Copy,
     ResultRead,
     Cleanup,
+    /// Every `exec` fails the way a broken Docker transport does.
+    Exec,
 }
 
 impl FakeRunner {
@@ -649,7 +793,13 @@ impl FakeRunner {
             container_id: "fake-container".to_string(),
             result_bytes: Vec::new(),
             exec_script: Vec::new(),
+            exec_used: Rc::new(RefCell::new(Vec::new())),
+            exec_log: Rc::new(RefCell::new(Vec::new())),
+            writes: Rc::new(RefCell::new(Vec::new())),
+            write_failure: None,
+            container_exists_after_remove: false,
             copied: Rc::new(RefCell::new(Vec::new())),
+            block_artifact: None,
         }
     }
 
@@ -708,9 +858,91 @@ impl FakeRunner {
         self
     }
 
+    /// Makes [`ContainerRunner::write_file`] fail this way.
+    pub fn with_write_failure(mut self, failure: WriteFileFailure) -> Self {
+        self.write_failure = Some(failure);
+        self
+    }
+
+    /// Leaves the container present when cleanup verifies its removal.
+    pub fn with_container_present_after_remove(mut self) -> Self {
+        self.container_exists_after_remove = true;
+        self
+    }
+
+    /// Fault injection: block the host-side write of `artifact` inside the run
+    /// directory that owns the next baseline bundle.
+    pub fn with_blocked_artifact(mut self, artifact: impl Into<String>) -> Self {
+        self.block_artifact = Some(artifact.into());
+        self
+    }
+
+    /// Every recorded `write_file` request, in order.
+    pub fn written_files(&self) -> Vec<WriteCall> {
+        self.writes.borrow().clone()
+    }
+
+    /// Every joined `exec` command, in order.
+    pub fn exec_commands(&self) -> Vec<String> {
+        self.exec_log.borrow().clone()
+    }
+
     /// Every recorded `copy_in` request, in order.
     pub fn copied_inputs(&self) -> Vec<CopyInCall> {
         self.copied.borrow().clone()
+    }
+
+    fn fake_exec(&self, command: &[String]) -> std::result::Result<ExecOutput, CommandFailure> {
+        let joined = command.join(" ");
+        self.exec_log.borrow_mut().push(joined.clone());
+        if self.failure == Some(FakeFailure::Exec) {
+            return Err(CommandFailure::Failed {
+                status: Some(1),
+                stderr: "exec transport failed".to_string(),
+            });
+        }
+        let mut used = self.exec_used.borrow_mut();
+        used.resize(self.exec_script.len(), false);
+        let selected = self
+            .exec_script
+            .iter()
+            .enumerate()
+            .find(|(index, reply)| !used[*index] && joined.contains(&reply.contains))
+            .map(|(index, reply)| (index, reply.clone()));
+        match selected {
+            Some((index, reply)) => {
+                if reply.once {
+                    used[index] = true;
+                }
+                if reply.timed_out {
+                    Err(CommandFailure::TimedOut)
+                } else {
+                    Ok(ExecOutput {
+                        status: reply.status,
+                        stdout: reply.stdout,
+                        stderr: reply.stderr,
+                    })
+                }
+            }
+            None => {
+                if joined.contains("realpath -m --") {
+                    let resolved = command
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| "/workspace/repo/file".to_string());
+                    return Ok(ExecOutput {
+                        status: 0,
+                        stdout: format!("{resolved}\n"),
+                        stderr: String::new(),
+                    });
+                }
+                Ok(ExecOutput {
+                    status: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+        }
     }
 }
 
@@ -789,6 +1021,12 @@ impl ContainerRunner for FakeRunner {
         dest: &str,
     ) -> std::result::Result<(), CommandFailure> {
         let is_dir = host.is_dir();
+        if let Some(artifact) = &self.block_artifact {
+            // `<run_dir>/.staging/baseline.bundle` -> `<run_dir>`
+            if let Some(run_dir) = host.parent().and_then(Path::parent) {
+                let _ = std::fs::create_dir_all(run_dir.join(artifact));
+            }
+        }
         self.copied.borrow_mut().push(CopyInCall {
             host: host.to_path_buf(),
             dest: dest.to_string(),
@@ -816,24 +1054,7 @@ impl ContainerRunner for FakeRunner {
         command: &[String],
         _timeout: Duration,
     ) -> std::result::Result<ExecOutput, CommandFailure> {
-        let joined = command.join(" ");
-        let reply = self
-            .exec_script
-            .iter()
-            .find(|reply| joined.contains(&reply.contains));
-        match reply {
-            Some(reply) if reply.timed_out => Err(CommandFailure::TimedOut),
-            Some(reply) => Ok(ExecOutput {
-                status: reply.status,
-                stdout: reply.stdout.clone(),
-                stderr: reply.stderr.clone(),
-            }),
-            None => Ok(ExecOutput {
-                status: 0,
-                stdout: String::new(),
-                stderr: String::new(),
-            }),
-        }
+        self.fake_exec(command)
     }
 
     fn exec_as_root(
@@ -842,24 +1063,7 @@ impl ContainerRunner for FakeRunner {
         command: &[String],
         _timeout: Duration,
     ) -> std::result::Result<ExecOutput, CommandFailure> {
-        let joined = command.join(" ");
-        let reply = self
-            .exec_script
-            .iter()
-            .find(|reply| joined.contains(&reply.contains));
-        match reply {
-            Some(reply) if reply.timed_out => Err(CommandFailure::TimedOut),
-            Some(reply) => Ok(ExecOutput {
-                status: reply.status,
-                stdout: reply.stdout.clone(),
-                stderr: reply.stderr.clone(),
-            }),
-            None => Ok(ExecOutput {
-                status: 0,
-                stdout: String::new(),
-                stderr: String::new(),
-            }),
-        }
+        self.fake_exec(command)
     }
 
     fn read_file(
@@ -870,6 +1074,37 @@ impl ContainerRunner for FakeRunner {
         match self.failure {
             Some(FakeFailure::ResultRead) => Err(CommandFailure::TimedOut),
             _ => Ok(self.result_bytes.clone()),
+        }
+    }
+
+    fn write_file(
+        &self,
+        _container: &ContainerId,
+        path: &str,
+        contents: &[u8],
+        timeout: Duration,
+    ) -> std::result::Result<(), WriteFileFailure> {
+        self.writes.borrow_mut().push(WriteCall {
+            path: path.to_string(),
+            contents: contents.to_vec(),
+            timeout,
+        });
+        match &self.write_failure {
+            Some(failure) => Err(failure.clone()),
+            None => Ok(()),
+        }
+    }
+
+    fn container_exists(
+        &self,
+        _container: &ContainerId,
+    ) -> std::result::Result<bool, CommandFailure> {
+        match self.failure {
+            Some(FakeFailure::Cleanup) => Err(CommandFailure::Failed {
+                status: Some(1),
+                stderr: "inspect failed".to_string(),
+            }),
+            _ => Ok(self.container_exists_after_remove),
         }
     }
 
@@ -996,9 +1231,31 @@ impl DockerCli {
         args: &[String],
         timeout: Duration,
     ) -> std::result::Result<RawOutput, CommandFailure> {
+        self.run_raw_inner(args, None, timeout)
+    }
+
+    fn run_raw_with_stdin(
+        &self,
+        args: &[String],
+        stdin: &[u8],
+        timeout: Duration,
+    ) -> std::result::Result<RawOutput, CommandFailure> {
+        self.run_raw_inner(args, Some(stdin.to_vec()), timeout)
+    }
+
+    fn run_raw_inner(
+        &self,
+        args: &[String],
+        stdin: Option<Vec<u8>>,
+        timeout: Duration,
+    ) -> std::result::Result<RawOutput, CommandFailure> {
         let mut child = Command::new(&self.binary)
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1009,6 +1266,13 @@ impl DockerCli {
                     CommandFailure::Missing(format!("{}: {error}", self.binary))
                 }
             })?;
+
+        if let Some(bytes) = stdin {
+            let mut pipe = child.stdin.take().expect("stdin is piped");
+            thread::spawn(move || {
+                let _ = pipe.write_all(&bytes);
+            });
+        }
 
         let mut stdout_pipe = child.stdout.take().expect("stdout is piped");
         let mut stderr_pipe = child.stderr.take().expect("stderr is piped");
@@ -1248,6 +1512,98 @@ impl ContainerRunner for DockerCli {
             RESULT_READ_TIMEOUT,
         )?;
         Ok(raw.stdout)
+    }
+
+    fn write_file(
+        &self,
+        container: &ContainerId,
+        path: &str,
+        contents: &[u8],
+        timeout: Duration,
+    ) -> std::result::Result<(), WriteFileFailure> {
+        // Both the second resolve and the write share one deadline so a slow
+        // daemon cannot spend more than the caller allowed.
+        let deadline = Instant::now() + timeout;
+        let first = deadline.saturating_duration_since(Instant::now());
+        if first.is_zero() {
+            return Err(WriteFileFailure::TimedOut);
+        }
+        let resolved = self
+            .run_raw(&self.exec_args(container, &realpath_command(path)), first)
+            .map_err(|failure| match failure {
+                CommandFailure::TimedOut => WriteFileFailure::TimedOut,
+                failure => WriteFileFailure::Environment(format!(
+                    "realpath failed: {}",
+                    describe_failure(&failure)
+                )),
+            })?;
+        let resolved_path = String::from_utf8_lossy(&resolved.stdout).trim().to_string();
+        if resolved.status != Some(0) || !resolved_path.starts_with("/workspace/repo/") {
+            return Err(WriteFileFailure::PathOutsideWorkspace(format!(
+                "realpath {:?} resolved to {:?}",
+                path, resolved_path
+            )));
+        }
+        let args = write_file_exec_args(&container.0, path);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(WriteFileFailure::TimedOut);
+        }
+        let raw = self
+            .run_raw_with_stdin(&args, contents, remaining)
+            .map_err(|failure| match failure {
+                CommandFailure::TimedOut => WriteFileFailure::TimedOut,
+                failure => WriteFileFailure::Environment(format!(
+                    "write failed: {}",
+                    describe_failure(&failure)
+                )),
+            })?;
+        if raw.status != Some(0) {
+            return Err(WriteFileFailure::Environment(format!(
+                "write command exited {:?}: {}",
+                raw.status,
+                String::from_utf8_lossy(&raw.stderr).trim()
+            )));
+        }
+        let actual = String::from_utf8_lossy(&raw.stdout)
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        let expected = crate::digest::sha256_digest(contents);
+        let expected_hex = expected.trim_start_matches("sha256:");
+        if actual != expected_hex {
+            return Err(WriteFileFailure::VerifyFailed {
+                expected,
+                actual: format!("sha256:{actual}"),
+            });
+        }
+        Ok(())
+    }
+
+    fn container_exists(
+        &self,
+        container: &ContainerId,
+    ) -> std::result::Result<bool, CommandFailure> {
+        let args = vec![
+            "inspect".to_string(),
+            "--type".to_string(),
+            "container".to_string(),
+            container.0.clone(),
+        ];
+        let raw = self.run_raw(&args, CLEANUP_TIMEOUT)?;
+        if raw.status == Some(0) {
+            return Ok(true);
+        }
+        let stderr = String::from_utf8_lossy(&raw.stderr);
+        if stderr.contains("No such") || stderr.contains("not found") {
+            Ok(false)
+        } else {
+            Err(CommandFailure::Failed {
+                status: raw.status,
+                stderr: stderr.trim().to_string(),
+            })
+        }
     }
 
     fn remove(&self, container: &ContainerId) -> std::result::Result<(), CommandFailure> {

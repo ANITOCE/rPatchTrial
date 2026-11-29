@@ -1172,3 +1172,8 @@ fn imported_parent_ids_are_carried_into_a_successful_regrade() {
     assert_eq!(stored["parentRecordId"], json!("imported-grade"));
     assert_eq!(stored["kind"], json!("regrade"));
 }
+
+// T034/T035: the run-record regradable facts live in their own module so the
+// documented `cargo test --test regrade_flow` covers them.
+#[path = "common/run_regrade.rs"]
+mod run_regrade;

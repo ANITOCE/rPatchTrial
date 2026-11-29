@@ -99,6 +99,22 @@ cargo run -- grade --task tasks/shipping-threshold/fixtures/task.malformed.json 
 
 ## 7. 相关文档
 
-- [使用说明](../../docs/usage.md)：`grade`、`regrade`、`task validate` 的参数、退出码、错误代码与记录字段。
+- [使用说明](../../docs/usage.md)：`run`、`grade`、`regrade`、`task validate` 的参数、退出码、错误代码与记录字段。
 - [失败夹具](fixtures/README.md)：每个夹具的合法前置条件、目标阶段与代码。
 - [去敏评分记录样例](../../examples/grade-record.sample.json)：一次通过的参考补丁评分记录。
+
+## 8. Agent 运行、重判与恢复
+
+`run` 在固定基准上启动脚本模型（或真实模型）完成读、改、测与显式提交，并把候选补丁交给同一套评分器。样例配置见 [`run-config.example.json`](run-config.example.json)，脚本模型见 [`fixtures/agent-scripts/`](fixtures/agent-scripts/)。
+
+```powershell
+cargo run -- run --task tasks/shipping-threshold/task.json `
+  --config tasks/shipping-threshold/run-config.example.json `
+  --model-script tasks/shipping-threshold/fixtures/agent-scripts/fix-and-commit.json --json
+```
+
+预期退出 `0`：`fix-and-commit.json` 先读到 `5000` 分测试失败，修改 `shipping.py`，复测通过后提交 `shipping.py`；评分 `goal-5000`、`regression-4999`、`regression-5001` 全部通过，`grading.regradable=true`。
+
+失败与预算场景使用 `fixtures/run-config.budget3.json`、`fixtures/run-config.wallclock1.json`、`fixtures/run-config.missing-test-command.json`、`fixtures/run-config.thinking-enabled.json` 以及 `no-commit.json`、`budget-exhausted.json`、`slow.json`。隔离验收使用 `fixtures/task.probe-checks.json` 与 `isolation-first.json`/`isolation-second.json`：第一轮写标记并读回，评分侧 `PROBE` 行命中为空；第二轮以稳定 `not-found` 结束且无候选。
+
+可重判运行用 `grading.recordId` 精确重判；不可重判运行（含评分锁冲突）用运行目录的 `task.anchored.json` 与 `candidate.patch` 重新评分。恢复前必须核对 `task.json` 摘要、三个绝对锚点字段与补丁大小/摘要；命令与判定顺序见[使用说明第 10 节](../../docs/usage.md#10-rpatchtrial-runphase-02)。

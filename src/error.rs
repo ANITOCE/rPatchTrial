@@ -12,9 +12,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Stage {
+    AgentInput,
     TaskInput,
     PatchScope,
     PatchApply,
+    ModelService,
+    ToolEnvironment,
     Environment,
     GradingTimeout,
     GradingIncomplete,
@@ -24,10 +27,13 @@ pub enum Stage {
 
 impl Stage {
     /// All stages in contract order.
-    pub const ALL: [Stage; 8] = [
+    pub const ALL: [Stage; 11] = [
+        Stage::AgentInput,
         Stage::TaskInput,
         Stage::PatchScope,
         Stage::PatchApply,
+        Stage::ModelService,
+        Stage::ToolEnvironment,
         Stage::Environment,
         Stage::GradingTimeout,
         Stage::GradingIncomplete,
@@ -38,9 +44,12 @@ impl Stage {
     /// Contract spelling, e.g. `"patch-scope"`.
     pub fn as_str(self) -> &'static str {
         match self {
+            Stage::AgentInput => "agent-input",
             Stage::TaskInput => "task-input",
             Stage::PatchScope => "patch-scope",
             Stage::PatchApply => "patch-apply",
+            Stage::ModelService => "model-service",
+            Stage::ToolEnvironment => "tool-environment",
             Stage::Environment => "environment",
             Stage::GradingTimeout => "grading-timeout",
             Stage::GradingIncomplete => "grading-incomplete",
@@ -57,9 +66,12 @@ impl Stage {
     /// Error codes the contract allows for this stage, in contract order.
     pub fn codes(self) -> &'static [ErrorCode] {
         match self {
+            Stage::AgentInput => AGENT_INPUT_CODES,
             Stage::TaskInput => TASK_INPUT_CODES,
             Stage::PatchScope => PATCH_SCOPE_CODES,
             Stage::PatchApply => PATCH_APPLY_CODES,
+            Stage::ModelService => MODEL_SERVICE_CODES,
+            Stage::ToolEnvironment => TOOL_ENVIRONMENT_CODES,
             Stage::Environment => ENVIRONMENT_CODES,
             Stage::GradingTimeout => GRADING_TIMEOUT_CODES,
             Stage::GradingIncomplete => GRADING_INCOMPLETE_CODES,
@@ -81,6 +93,18 @@ impl Stage {
         matches!(self, Stage::PatchScope | Stage::PatchApply)
     }
 }
+
+const AGENT_INPUT_CODES: &[ErrorCode] = &[ErrorCode::RunConfigParse, ErrorCode::RunConfigSchema];
+
+const MODEL_SERVICE_CODES: &[ErrorCode] = &[
+    ErrorCode::ModelUnavailable,
+    ErrorCode::ModelAuth,
+    ErrorCode::ModelQuota,
+    ErrorCode::ModelRateLimited,
+    ErrorCode::ModelResponse,
+];
+
+const TOOL_ENVIRONMENT_CODES: &[ErrorCode] = &[ErrorCode::ToolEnvironment];
 
 const TASK_INPUT_CODES: &[ErrorCode] = &[
     ErrorCode::TaskParse,
@@ -140,7 +164,11 @@ const REGRADE_INPUT_CODES: &[ErrorCode] = &[
     ErrorCode::PathUnresolved,
 ];
 
-const INTERNAL_CODES: &[ErrorCode] = &[ErrorCode::RecordLockConflict, ErrorCode::Internal];
+const INTERNAL_CODES: &[ErrorCode] = &[
+    ErrorCode::RecordLockConflict,
+    ErrorCode::Internal,
+    ErrorCode::CommitUnconfirmed,
+];
 
 impl fmt::Display for Stage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -156,6 +184,15 @@ impl fmt::Display for Stage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ErrorCode {
+    RunConfigParse,
+    RunConfigSchema,
+    ModelUnavailable,
+    ModelAuth,
+    ModelQuota,
+    ModelRateLimited,
+    ModelResponse,
+    ToolEnvironment,
+    CommitUnconfirmed,
     TaskParse,
     TaskSchema,
     TaskUnreadable,
@@ -199,7 +236,16 @@ pub enum ErrorCode {
 
 impl ErrorCode {
     /// Every unique error code, in contract order.
-    pub const ALL: [ErrorCode; 39] = [
+    pub const ALL: [ErrorCode; 48] = [
+        ErrorCode::RunConfigParse,
+        ErrorCode::RunConfigSchema,
+        ErrorCode::ModelUnavailable,
+        ErrorCode::ModelAuth,
+        ErrorCode::ModelQuota,
+        ErrorCode::ModelRateLimited,
+        ErrorCode::ModelResponse,
+        ErrorCode::ToolEnvironment,
+        ErrorCode::CommitUnconfirmed,
         ErrorCode::TaskParse,
         ErrorCode::TaskSchema,
         ErrorCode::TaskUnreadable,
@@ -244,6 +290,15 @@ impl ErrorCode {
     /// Contract spelling, e.g. `"container-start-failed"`.
     pub fn as_str(self) -> &'static str {
         match self {
+            ErrorCode::RunConfigParse => "run-config-parse",
+            ErrorCode::RunConfigSchema => "run-config-schema",
+            ErrorCode::ModelUnavailable => "model-unavailable",
+            ErrorCode::ModelAuth => "model-auth",
+            ErrorCode::ModelQuota => "model-quota",
+            ErrorCode::ModelRateLimited => "model-rate-limited",
+            ErrorCode::ModelResponse => "model-response",
+            ErrorCode::ToolEnvironment => "tool-environment",
+            ErrorCode::CommitUnconfirmed => "commit-unconfirmed",
             ErrorCode::TaskParse => "task-parse",
             ErrorCode::TaskSchema => "task-schema",
             ErrorCode::TaskUnreadable => "task-unreadable",
@@ -296,6 +351,13 @@ impl ErrorCode {
     /// Stages that accept this code, in contract order.
     pub fn stages(self) -> &'static [Stage] {
         match self {
+            ErrorCode::RunConfigParse | ErrorCode::RunConfigSchema => AGENT_INPUT_ONLY,
+            ErrorCode::ModelUnavailable
+            | ErrorCode::ModelAuth
+            | ErrorCode::ModelQuota
+            | ErrorCode::ModelRateLimited
+            | ErrorCode::ModelResponse => MODEL_SERVICE_ONLY,
+            ErrorCode::ToolEnvironment => TOOL_ENVIRONMENT_ONLY,
             ErrorCode::TaskParse
             | ErrorCode::TaskSchema
             | ErrorCode::TaskUnreadable
@@ -333,11 +395,16 @@ impl ErrorCode {
             | ErrorCode::CandidateMismatch
             | ErrorCode::ExpectationMismatch
             | ErrorCode::PathUnresolved => REGRADE_INPUT_ONLY,
-            ErrorCode::RecordLockConflict | ErrorCode::Internal => INTERNAL_ONLY,
+            ErrorCode::RecordLockConflict | ErrorCode::Internal | ErrorCode::CommitUnconfirmed => {
+                INTERNAL_ONLY
+            }
         }
     }
 }
 
+const AGENT_INPUT_ONLY: &[Stage] = &[Stage::AgentInput];
+const MODEL_SERVICE_ONLY: &[Stage] = &[Stage::ModelService];
+const TOOL_ENVIRONMENT_ONLY: &[Stage] = &[Stage::ToolEnvironment];
 const TASK_INPUT_ONLY: &[Stage] = &[Stage::TaskInput];
 const TASK_INPUT_AND_REGRADE: &[Stage] = &[Stage::TaskInput, Stage::RegradeInput];
 const PLATFORM_STAGES: &[Stage] = &[Stage::TaskInput, Stage::Environment, Stage::RegradeInput];

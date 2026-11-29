@@ -15,6 +15,7 @@ use crate::grading::{
     RegradeRequest,
 };
 use crate::record::{GradeRecord, Outcome};
+use crate::run::{RunOutcome, RunRequest};
 use crate::task::{self, TaskRecord};
 
 /// Candidate passed and all checks passed.
@@ -44,12 +45,33 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Run one agent session against a fixed task.
+    Run(RunArgs),
     /// Grade a candidate patch against a fixed task.
     Grade(GradeArgs),
     /// Regrade a saved record with operator-provided expectations.
     Regrade(RegradeArgs),
     /// Task utilities.
     Task(TaskArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Task record file.
+    #[arg(long, value_name = "task.json")]
+    pub task: PathBuf,
+    /// Run configuration file.
+    #[arg(long, value_name = "run-config.json")]
+    pub config: PathBuf,
+    /// Records root directory.
+    #[arg(long = "records-dir", value_name = "dir", default_value = DEFAULT_RECORDS_DIR)]
+    pub records_dir: PathBuf,
+    /// Deterministic model script instead of the real service.
+    #[arg(long = "model-script", value_name = "script.json")]
+    pub model_script: Option<PathBuf>,
+    /// Print the run record as JSON on stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -174,9 +196,64 @@ where
         }
     };
     match cli.command {
+        Command::Run(args) => run_run(&args, runner),
         Command::Grade(args) => run_grade(&args, runner),
         Command::Regrade(args) => run_regrade(&args, runner),
         Command::Task(args) => run_task(&args, runner),
+    }
+}
+
+fn run_run(args: &RunArgs, runner: &dyn ContainerRunner) -> CommandOutput {
+    if args.task.as_os_str().is_empty() {
+        return usage("--task must not be empty");
+    }
+    if args.config.as_os_str().is_empty() {
+        return usage("--config must not be empty");
+    }
+    if args.records_dir.as_os_str().is_empty() {
+        return usage("--records-dir must not be empty");
+    }
+    let request = RunRequest {
+        task_file: args.task.clone(),
+        config_file: args.config.clone(),
+        records_dir: args.records_dir.clone(),
+        model_script: args.model_script.clone(),
+    };
+    match crate::run::run(&request, runner) {
+        Ok(outcome) => finished_run(outcome, args.json),
+        Err(error) if error.stage == Stage::AgentInput => usage(error.message),
+        Err(error) => CommandOutput {
+            exit_code: EXIT_FATAL,
+            stdout: String::new(),
+            stderr: format!("error: cannot complete the run: {}\n", error.message),
+        },
+    }
+}
+
+fn finished_run(outcome: RunOutcome, json: bool) -> CommandOutput {
+    let mut stderr = String::new();
+    for warning in &outcome.record.warnings {
+        stderr.push_str(&format!("warning: {warning}\n"));
+    }
+    let stdout = if json {
+        match outcome.record.to_json_pretty() {
+            Ok(json) => json,
+            Err(error) => {
+                stderr.push_str(&format!("error: {}\n", error.message));
+                return CommandOutput {
+                    exit_code: EXIT_FATAL,
+                    stdout: String::new(),
+                    stderr,
+                };
+            }
+        }
+    } else {
+        crate::run::render_summary(&outcome)
+    };
+    CommandOutput {
+        exit_code: outcome.exit_code,
+        stdout,
+        stderr,
     }
 }
 
