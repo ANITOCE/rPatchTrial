@@ -6,8 +6,9 @@ rPatchTrial measures how well code agents fix bugs by using fixed defect tasks a
 
 ## Current scope
 
-- Delivered (Phase 01): the fixed `shipping-threshold` task, the `grade`/`regrade`/`task validate` CLI entries, reference and wrong-candidate calibration, failure fixtures, grade records and regrade.
-- Delivered (Phase 02): the `run` entry point driving a real model through the execution container and tool loop, complete run records and their invariants, execution/grading workspace isolation, budget and abnormal-termination classification, regrading and anchored recovery. Both phases are merged into `feat/first-mvp` and submitted to `main` in the overall PR [#1](https://github.com/ANITOCE/rPatchTrial/pull/1); the post-merge verification follows that merge.
+- Complete (Phase 01): the fixed `shipping-threshold` task, the `grade`/`regrade`/`task validate` CLI entries, reference and wrong-candidate calibration, failure fixtures, grade records and regrade.
+- Complete (Phase 02): the `run` entry point driving a real model through the execution container and tool loop, complete run records and their invariants, execution/grading workspace isolation, budget and abnormal-termination classification, regrading and anchored recovery. Both phases are `done` and passed the project-level acceptance; the overall PR [#2](https://github.com/ANITOCE/rPatchTrial/pull/2) delivers them to `main`.
+- The development guide (`first-mvp` `0.3.0`) is sealed; later iterations use a new guide that states how it supersedes this one.
 - Later iterations: official SWE-bench integration, additional model providers and batch orchestration.
 
 ## Prerequisites
@@ -30,7 +31,7 @@ The unmodified baseline exits `1`; the reference patch exits `0`. Each run write
 
 ## Documentation
 
-- [Development guide](docs/plan/first-mvp-guide.en.md): roadmap, phase status and acceptance criteria ([中文](docs/plan/first-mvp-guide.md)).
+- [Development guide (sealed)](docs/plan/first-mvp-guide.en.md): roadmap, phase status, acceptance criteria and the sealing record ([中文](docs/plan/first-mvp-guide.md)).
 - [Usage](docs/usage.en.md): arguments, exit codes, error codes and record fields for `run`, `grade`, `regrade` and `task validate` ([中文](docs/usage.md)).
 - [Task description](tasks/shipping-threshold/README.en.md): problem, fixed inputs, the three checks, reference/wrong patches and reproduction commands ([中文](tasks/shipping-threshold/README.md)).
 - [Problem statement](tasks/shipping-threshold/problem.md).

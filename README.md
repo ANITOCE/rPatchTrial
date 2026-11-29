@@ -6,8 +6,9 @@ rPatchTrial 用固定的缺陷任务和独立验收环境衡量代码 Agent 的�
 
 ## 当前范围
 
-- 已交付（Phase 01）：固定任务 `shipping-threshold`、`grade`/`regrade`/`task validate` 三个 CLI 入口、参考与错误候选校准、失败夹具、评分记录与重判。
-- 已交付（Phase 02）：`run` 入口驱动的真实模型 Agent 闭环——执行容器与工具循环、完整运行记录及其不变量、执行与评分工作区隔离、预算与异常结束分类、重判与锚点恢复。两个 Phase 已合入 `feat/first-mvp`，并随整体 PR [#1](https://github.com/ANITOCE/rPatchTrial/pull/1) 提交 `main`；合入后的全量验证待 PR 合入。
+- 已完成（Phase 01）：固定任务 `shipping-threshold`、`grade`/`regrade`/`task validate` 三个 CLI 入口、参考与错误候选校准、失败夹具、评分记录与重判。
+- 已完成（Phase 02）：`run` 入口驱动的真实模型 Agent 闭环——执行容器与工具循环、完整运行记录及其不变量、执行与评分工作区隔离、预算与异常结束分类、重判与锚点恢复。两个 Phase 均已标记 `done` 并通过项目级验收，随整体 PR [#2](https://github.com/ANITOCE/rPatchTrial/pull/2) 提交 `main`。
+- 开发指南已封存（`first-mvp` `0.3.0`），后续迭代另建指南并注明替代关系。
 - 更后续迭代：官方 SWE-bench 接入、额外模型服务与批量编排。
 
 ## 前置条件
@@ -30,7 +31,7 @@ cargo run -- grade --task $task --candidate tasks/shipping-threshold/patches/ref
 
 ## 文档
 
-- [开发指南](docs/plan/first-mvp-guide.md)：路线图、各阶段状态与验收标准（[English](docs/plan/first-mvp-guide.en.md)）。
+- [开发指南（已封存）](docs/plan/first-mvp-guide.md)：路线图、各阶段状态、验收标准与封存记录（[English](docs/plan/first-mvp-guide.en.md)）。
 - [使用说明](docs/usage.md)：`run`、`grade`、`regrade`、`task validate` 的参数、退出码、错误代码与记录字段（[English](docs/usage.en.md)）。
 - [题目说明](tasks/shipping-threshold/README.md)：题面、固定输入、三项检查、参考/错误补丁与复现命令（[English](tasks/shipping-threshold/README.en.md)）。
 - [题面正文](tasks/shipping-threshold/problem.md)。
