@@ -2,11 +2,13 @@
 
 [中文](first-mvp-guide.md)
 
+> **Sealed (2026-11-30)** — Both phases of the first MVP are complete and passed the project-level acceptance, so this guide is sealed. Later iterations use a new guide and state how they revise or replace this one.
+
 ## Document Information
 
 - Project and scenario — `rPatchTrial`, first MVP of a new project
 - Guide and version — `first-mvp`, `0.3.0`
-- Status — `accepted`, following the requester's instruction to start Phase 01 P0 on 2026-11-25
+- Status — `done`; the requester confirmed the project-level acceptance and the seal on 2026-11-30
 - Owner, creation date, and last updated date — rPatchTrial requester, 2026-11-24, 2026-11-30
 - Workflow tools — shared workflow manual 4.1, Spec Kit 1.2.5, Superpowers 7.0.1, GitHub Copilot CLI 1.0.111 in skills mode
 
@@ -80,8 +82,8 @@ The task runs offline. Phase 01 builds and calibrates the fixture repository, re
 
 | Phase | Name | Goals | Dependencies | Public deliverable summary | Status |
 |---|---|---|---|---|---|
-| Phase 01 | Fixed Task and Independent Grading | G1, G3, G4, G5 | None | Task definition, purpose-built fixture, grading and regrading entry point | `pr-pending` |
-| Phase 02 | Real Agent Loop and Run Evidence | G1–G5 | Phase 01 | In-container agent tool loop, patch handoff, complete run records | `pr-pending` |
+| Phase 01 | Fixed Task and Independent Grading | G1, G3, G4, G5 | None | Task definition, purpose-built fixture, grading and regrading entry point | `done` |
+| Phase 02 | Real Agent Loop and Run Evidence | G1–G5 | Phase 01 | In-container agent tool loop, patch handoff, complete run records | `done` |
 
 ### 4.2 Phase Entries
 
@@ -98,7 +100,7 @@ The task runs offline. Phase 01 builds and calibrates the fixture repository, re
   - `P01-A2` For `shipping-threshold`, the unpatched baseline fails the target assertion at `5000` cents and passes both regression assertions. The reference patch passes all assertions. Two independent regrades agree. Each control run and regrade retains individual results for all three expected checks (G3, G4, G5).
   - `P01-A3` Reject the bad `shipping-threshold` candidate for its regression at `4999` cents even though it passes the target assertion. Reject a patch that cannot apply to the verified baseline. Simulate an environment setup failure, a grading timeout, and a grader that skips an expected check. Each records an error stage and leaves the grade empty (G4, G5).
 
-- Status and public commit or PR references — `pr-pending`. P0–P13 completed on the Phase branch and passed independent review: the fixed task, the `shipping-threshold` fixture, the Windows grading/regrading CLI, the failure-fixture matrix and a desensitized sample record are delivered, and candidate `2955e5a` passed the full gates and the real-container calibration. `feat/first-mvp-phase1` has been merged into `feat/first-mvp` and is submitted to `main` in the overall PR [#1](https://github.com/ANITOCE/rPatchTrial/pull/1); the post-merge verification and the `done` writeback wait for that merge.
+- Status and public commit or PR references — `done`. P0–P13 completed and passed independent review: the fixed task, the `shipping-threshold` fixture, the Windows grading/regrading CLI, the failure-fixture matrix and a desensitized sample record are delivered, and candidate `2955e5a` passed the full gates and the real-container calibration. `feat/first-mvp-phase1` has been merged into `feat/first-mvp`; after the project-level acceptance passed and the requester confirmed it on 2026-11-30, the phase is marked `done`, and the public delivery completes when the overall PR [#2](https://github.com/ANITOCE/rPatchTrial/pull/2) merges into `main`.
 
 #### Phase 02 · Real Agent Loop and Run Evidence
 
@@ -114,7 +116,7 @@ The task runs offline. Phase 01 builds and calibrates the fixture repository, re
   - `P02-A3` A controlled model triggers natural termination without submission, budget exhaustion, and tool environment failure. Verify each record, actual request counts, and applicable container cleanup evidence. Independently regrading a saved task and candidate produces a new record traceable to the original grade (G2, G4, G5).
   - `P02-A4` Use a controlled model to run the actual `shipping-threshold` development test, read its failure, edit the shipping implementation, rerun the test successfully, and submit. The run record links the failure result, later model request, edit, rerun, and submission. All three independent grading checks pass (G2, G4, G5).
 
-- Status and public commit or PR references — `pr-pending`. P0–P13 completed on the Phase branch and passed independent review: the `run` entry point, the execution container and tool loop, complete run records and their invariants, execution/grading workspace isolation, budget and abnormal-termination classification, regrading and recovery, and the bilingual usage instructions with a desensitized run-record sample are delivered. Candidate `6c74c13` passed the full gates, the real-container acceptance and the live-model loop, and the merge commit `8c61a08` passed the full gates again. `feat/first-mvp-phase2` has been merged into `feat/first-mvp` and is submitted to `main` in the overall PR [#1](https://github.com/ANITOCE/rPatchTrial/pull/1); the post-merge verification and the `done` writeback wait for that merge.
+- Status and public commit or PR references — `done`. P0–P13 completed and passed independent review: the `run` entry point, the execution container and tool loop, complete run records and their invariants, execution/grading workspace isolation, budget and abnormal-termination classification, regrading and recovery, and the bilingual usage instructions with a desensitized run-record sample are delivered. Candidate `6c74c13` passed the full gates, the real-container acceptance and the live-model loop, and the merge commit `8c61a08` passed the full gates again. `feat/first-mvp-phase2` has been merged into `feat/first-mvp`; after the project-level acceptance passed and the requester confirmed it on 2026-11-30, the phase is marked `done`, and the public delivery completes when the overall PR [#2](https://github.com/ANITOCE/rPatchTrial/pull/2) merges into `main`.
 
 ### 4.3 Sequencing and Independent Work
 
@@ -133,12 +135,12 @@ Record execution in one language using the [Phase template](../templates/phase-t
 
 ### 6.2 Project Acceptance (Before Sealing)
 
-- [ ] Both Phases are `done` and evidence maps every Phase acceptance criterion to `G1`–`G5`.
-- [ ] On Windows, a real agent completes a run against the calibrated fixture and receives an independent grade in a Linux container. Independently regrading its patch produces the same verdict and retains a separate record.
-- [ ] Evidence is available for the baseline, reference patch, bad candidate, no submission, budget exhaustion, and platform failure. The controls and candidate use the same fixed grading inputs.
-- [ ] Governance and quality checks pass. Open issues are closed or carried forward with requester approval. Branch disposition is recorded.
-- [ ] Both guides agree on content, status, and public references. Proposed changes pass publication boundary checks.
-- Current progress (2026-11-30) — The overall PR [#1](https://github.com/ANITOCE/rPatchTrial/pull/1) is open and both phases are `pr-pending`; this acceptance runs after the PR merges. Evidence already exists for the live agent run and independent grade (independently reviewed at P11), the baseline/reference/bad-candidate/no-submission/budget-exhaustion/platform-failure records, formatting and lint checks, the full test and real-container suites, and bilingual status and public-boundary checks. Still pending: the post-merge verification on `main`, the Phase `done` writeback, the branch disposition, and the sealing confirmation in [Section 9](#9-seal-both-guide-versions).
+- [x] Both Phases are `done` and evidence maps every Phase acceptance criterion to `G1`–`G5`.
+- [x] On Windows, a real agent completes a run against the calibrated fixture and receives an independent grade in a Linux container. Independently regrading its patch produces the same verdict and retains a separate record.
+- [x] Evidence is available for the baseline, reference patch, bad candidate, no submission, budget exhaustion, and platform failure. The controls and candidate use the same fixed grading inputs.
+- [x] Governance and quality checks pass. Open issues are closed or carried forward with requester approval. Branch disposition is recorded.
+- [x] Both guides agree on content, status, and public references. Proposed changes pass publication boundary checks.
+- Acceptance conclusion (2026-11-30) — The requester confirmed that the project-level acceptance is complete, with a `fully passed` review conclusion. Both phases are marked `done`, and this guide is sealed per [Section 9](#9-seal-both-guide-versions). Evidence includes the independent P7 and P11 reviews of both phases, the live-model run and independent grade, the calibration controls and failure fixtures, the post-merge full gates, and the bilingual and publication-boundary checks.
 
 ### 6.3 Regression Strategy
 
@@ -157,7 +159,10 @@ This is the first MVP. Phase 02 preserves the Phase 01 CLI, calibration controls
 - `0.3.0` (2026-11-24) — `codex-brainstorm` documented the task choice, individual check evidence and handling of missing checks, and the controlled Phase 02 test feedback loop. The bilingual revision awaits requester review and approval.
 - `0.3.0` (2026-11-25) — The requester instructed the start of Phase 01 P0. The current bilingual revision is recorded as `accepted`.
 - `0.3.0` (2026-11-30) — After both phases were integrated locally and passed post-merge verification, the roadmap status moved to `pr-pending` and the overall PR reference and the current project-acceptance progress were recorded.
+- `0.3.0` (2026-11-30) — The project-level acceptance passed with a `fully passed` review; both phases are `done` and the bilingual guides are sealed.
 
 ## 9. Seal Both Guide Versions
 
 After Section 6.2 passes, obtain requester approval to seal both guides. Set both versions to `done`, record the sealing date, add a read-only banner, set local read-only attributes, and commit `docs: seal development guide first-mvp`. Verify both attributes, the sealing commit, and the date. Record how any later iteration relates to this guide in a new guide.
+
+Sealing record — 2026-11-30: after the project-level acceptance passed, the requester confirmed the seal. Both guides are `done`, carry the seal banner and date, and have local read-only attributes set. The sealing commit is `docs: seal development guide first-mvp`.
