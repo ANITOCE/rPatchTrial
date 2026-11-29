@@ -7,7 +7,7 @@
 - Project and scenario — `rPatchTrial`, first MVP of a new project
 - Guide and version — `first-mvp`, `0.3.0`
 - Status — `accepted`, following the requester's instruction to start Phase 01 P0 on 2026-11-25
-- Owner, creation date, and last updated date — rPatchTrial requester, 2026-11-24, 2026-11-25
+- Owner, creation date, and last updated date — rPatchTrial requester, 2026-11-24, 2026-11-29
 - Workflow tools — shared workflow manual 4.1, Spec Kit 1.2.5, Superpowers 7.0.1, GitHub Copilot CLI 1.0.111 in skills mode
 
 ## 1. Overview
@@ -81,7 +81,7 @@ The task runs offline. Phase 01 builds and calibrates the fixture repository, re
 | Phase | Name | Goals | Dependencies | Public deliverable summary | Status |
 |---|---|---|---|---|---|
 | Phase 01 | Fixed Task and Independent Grading | G1, G3, G4, G5 | None | Task definition, purpose-built fixture, grading and regrading entry point | `in-progress` |
-| Phase 02 | Real Agent Loop and Run Evidence | G1–G5 | Phase 01 | In-container agent tool loop, patch handoff, complete run records | `planned` |
+| Phase 02 | Real Agent Loop and Run Evidence | G1–G5 | Phase 01 | In-container agent tool loop, patch handoff, complete run records | `in-progress` |
 
 ### 4.2 Phase Entries
 
@@ -114,7 +114,7 @@ The task runs offline. Phase 01 builds and calibrates the fixture repository, re
   - `P02-A3` A controlled model triggers natural termination without submission, budget exhaustion, and tool environment failure. Verify each record, actual request counts, and applicable container cleanup evidence. Independently regrading a saved task and candidate produces a new record traceable to the original grade (G2, G4, G5).
   - `P02-A4` Use a controlled model to run the actual `shipping-threshold` development test, read its failure, edit the shipping implementation, rerun the test successfully, and submit. The run record links the failure result, later model request, edit, rerun, and submission. All three independent grading checks pass (G2, G4, G5).
 
-- Status and public commit or PR references — `planned`. Public references are pending delivery.
+- Status and public commit or PR references — `in-progress`. P0–P13 completed on the Phase branch and passed independent review: the `run` entry point, the execution container and tool loop, complete run records and their invariants, execution/grading workspace isolation, budget and abnormal-termination classification, regrading and recovery, and the bilingual usage instructions with a desensitized run-record sample are delivered locally. Candidate `6c74c13` passed the full gates, the real-container acceptance and the live-model loop, and the merge commit `8c61a08` passed the full gates again. `feat/first-mvp-phase2` has been merged into `feat/first-mvp`; the public PR and the post-merge-on-`main` verification complete together after all phases, per the owner's plan, and the references follow then.
 
 ### 4.3 Sequencing and Independent Work
 

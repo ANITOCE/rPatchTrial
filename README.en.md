@@ -7,7 +7,7 @@ rPatchTrial measures how well code agents fix bugs by using fixed defect tasks a
 ## Current scope
 
 - Delivered (Phase 01): the fixed `shipping-threshold` task, the `grade`/`regrade`/`task validate` CLI entries, reference and wrong-candidate calibration, failure fixtures, grade records and regrade.
-- Next (Phase 02): a real model agent loop, execution containers and full run records.
+- Delivered (Phase 02, integrated locally): the `run` entry point driving a real model through the execution container and tool loop, complete run records and their invariants, execution/grading workspace isolation, budget and abnormal-termination classification, regrading and anchored recovery. Both phases are merged into `feat/first-mvp`; the public PR and the post-merge-on-`main` verification follow as one submission, per the owner's plan.
 - Later iterations: official SWE-bench integration, additional model providers and batch orchestration.
 
 ## Prerequisites
@@ -36,6 +36,7 @@ The unmodified baseline exits `1`; the reference patch exits `0`. Each run write
 - [Problem statement](tasks/shipping-threshold/problem.md).
 - [Failure fixtures](tasks/shipping-threshold/fixtures/README.en.md): target stages, error codes and valid preconditions.
 - [Desensitized grade-record sample](examples/grade-record.sample.json).
+- [Desensitized run-record sample](examples/run-record.sample.json): a complete record produced by `run`, with the model-visible JSON tool bodies and five host paths desensitized.
 
 ## Repository layout
 
@@ -47,7 +48,7 @@ The unmodified baseline exits `1`; the reference patch exits `0`. Each run write
 | `tasks/shipping-threshold/` | Fixed task, grading materials, patches and fixtures. |
 | `scripts/build-sample-repo.ps1` | Deterministically rebuilds the sample baseline repository. |
 | `docs/usage.md` | Usage guide. |
-| `examples/grade-record.sample.json` | Desensitized grade-record sample. |
+| `examples/grade-record.sample.json`, `examples/run-record.sample.json` | Desensitized grade-record and run-record samples. |
 | `runs/` | Local grade records, not committed. |
 
 ## Quality checks
@@ -67,7 +68,7 @@ cargo test -- --ignored --nocapture
 ## Notes
 
 - `taskSource`, the task snapshot, per-check results and logs in a grade record make fixed inputs and failure stages reviewable.
-- Credentials and authorization headers are never written to stdout, stderr or records; Phase 01 reads no model-service credentials.
+- Credentials and authorization headers are never written to stdout, stderr or records. Grading reads no model-service credentials; `run` reads the model key only from the environment variable named in the run config and never persists it.
 - `runs/` is a local records directory and is listed in `.gitignore`.
 
 ## License
