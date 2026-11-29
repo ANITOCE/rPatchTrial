@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "model": {
+    "provider": "deepseek",
+    "id": "deepseek-flash",
+    "baseUrl": "https://api.deepseek.com"
+  },
+  "limits": {
+    "wallClockSeconds": 1800,
+    "maxModelRequests": 40
+  },
+  "developmentTests": {
+    "command": ["definitely-not-a-real-command-xyz"],
+    "workdir": "/workspace/repo",
+    "timeoutSeconds": 30
+  }
+}

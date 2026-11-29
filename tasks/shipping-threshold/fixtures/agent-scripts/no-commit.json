@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "steps": [
+    {
+      "respond": {
+        "toolCalls": [
+          { "name": "read_file", "arguments": { "path": "problem.md" } }
+        ]
+      }
+    },
+    {
+      "respond": {
+        "toolCalls": [
+          { "name": "run_tests", "arguments": {} }
+        ]
+      }
+    },
+    {
+      "respond": { "content": "I did not change the implementation." }
+    }
+  ]
+}

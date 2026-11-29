@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "steps": [
+    {
+      "respond": {
+        "toolCalls": [
+          { "name": "read_file", "arguments": { "path": "marker.tmp" } }
+        ]
+      }
+    },
+    {
+      "match": {
+        "lastToolOk": false,
+        "lastToolErrorCode": "not-found"
+      },
+      "respond": { "content": "The marker is gone." }
+    }
+  ]
+}

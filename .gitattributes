@@ -1,0 +1,3 @@
+*.patch text eol=lf
+tasks/**/*.py text eol=lf
+tasks/**/*.json text eol=lf
