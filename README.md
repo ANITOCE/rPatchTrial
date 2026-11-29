@@ -2,12 +2,12 @@
 
 [English](README.en.md)
 
-rPatchTrial 用固定的缺陷任务和独立验收环境衡量代码 Agent 的修复效果。开发者可以审阅改动、工具反馈和评分，确认失败发生在哪一步，并在相同的任务输入下比较 Agent 策略。Phase 01 交付 Windows 原生 Rust CLI：候选只以 Git 补丁传入，评分在本地 Docker Linux 容器的干净工作区中从固定提交重新开始，并写出可复核的逐项记录。
+rPatchTrial 用固定的缺陷任务和独立验收环境衡量代码 Agent 的修复效果。开发者可以审阅改动、工具反馈和评分，确认失败发生在哪一步，并在相同的任务输入下比较 Agent 策略。Windows 原生 Rust CLI 交付两段能力：候选只以 Git 补丁传入，评分在本地 Docker Linux 容器的干净工作区中从固定提交重新开始并写出可复核的逐项记录；`run` 让真实模型在独立执行容器中读取、修改和测试代码并显式提交，完整记录模型请求、工具反馈、预算与结束原因。
 
 ## 当前范围
 
-- 已完成（Phase 01）：固定任务 `shipping-threshold`、`grade`/`regrade`/`task validate` 三个 CLI 入口、参考与错误候选校准、失败夹具、评分记录与重判。
-- 已完成（Phase 02，本地集成）：`run` 入口驱动的真实模型 Agent 闭环——执行容器与工具循环、完整运行记录及其不变量、执行与评分工作区隔离、预算与异常结束分类、重判与锚点恢复。两个 Phase 已合入 `feat/first-mvp`；公开 PR 与合入 `main` 后的验证按负责人安排随整体提交。
+- 已交付（Phase 01）：固定任务 `shipping-threshold`、`grade`/`regrade`/`task validate` 三个 CLI 入口、参考与错误候选校准、失败夹具、评分记录与重判。
+- 已交付（Phase 02）：`run` 入口驱动的真实模型 Agent 闭环——执行容器与工具循环、完整运行记录及其不变量、执行与评分工作区隔离、预算与异常结束分类、重判与锚点恢复。两个 Phase 已合入 `feat/first-mvp`，并随整体 PR [#1](https://github.com/ANITOCE/rPatchTrial/pull/1) 提交 `main`；合入后的全量验证待 PR 合入。
 - 更后续迭代：官方 SWE-bench 接入、额外模型服务与批量编排。
 
 ## 前置条件
@@ -31,7 +31,7 @@ cargo run -- grade --task $task --candidate tasks/shipping-threshold/patches/ref
 ## 文档
 
 - [开发指南](docs/plan/first-mvp-guide.md)：路线图、各阶段状态与验收标准（[English](docs/plan/first-mvp-guide.en.md)）。
-- [使用说明](docs/usage.md)：`grade`、`regrade`、`task validate` 的参数、退出码、错误代码与记录字段（[English](docs/usage.en.md)）。
+- [使用说明](docs/usage.md)：`run`、`grade`、`regrade`、`task validate` 的参数、退出码、错误代码与记录字段（[English](docs/usage.en.md)）。
 - [题目说明](tasks/shipping-threshold/README.md)：题面、固定输入、三项检查、参考/错误补丁与复现命令（[English](tasks/shipping-threshold/README.en.md)）。
 - [题面正文](tasks/shipping-threshold/problem.md)。
 - [失败夹具](tasks/shipping-threshold/fixtures/README.md)：目标阶段、错误代码与合法前置条件。

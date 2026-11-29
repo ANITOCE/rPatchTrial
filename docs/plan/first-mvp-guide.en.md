@@ -7,7 +7,7 @@
 - Project and scenario — `rPatchTrial`, first MVP of a new project
 - Guide and version — `first-mvp`, `0.3.0`
 - Status — `accepted`, following the requester's instruction to start Phase 01 P0 on 2026-11-25
-- Owner, creation date, and last updated date — rPatchTrial requester, 2026-11-24, 2026-11-29
+- Owner, creation date, and last updated date — rPatchTrial requester, 2026-11-24, 2026-11-30
 - Workflow tools — shared workflow manual 4.1, Spec Kit 1.2.5, Superpowers 7.0.1, GitHub Copilot CLI 1.0.111 in skills mode
 
 ## 1. Overview
@@ -80,8 +80,8 @@ The task runs offline. Phase 01 builds and calibrates the fixture repository, re
 
 | Phase | Name | Goals | Dependencies | Public deliverable summary | Status |
 |---|---|---|---|---|---|
-| Phase 01 | Fixed Task and Independent Grading | G1, G3, G4, G5 | None | Task definition, purpose-built fixture, grading and regrading entry point | `in-progress` |
-| Phase 02 | Real Agent Loop and Run Evidence | G1–G5 | Phase 01 | In-container agent tool loop, patch handoff, complete run records | `in-progress` |
+| Phase 01 | Fixed Task and Independent Grading | G1, G3, G4, G5 | None | Task definition, purpose-built fixture, grading and regrading entry point | `pr-pending` |
+| Phase 02 | Real Agent Loop and Run Evidence | G1–G5 | Phase 01 | In-container agent tool loop, patch handoff, complete run records | `pr-pending` |
 
 ### 4.2 Phase Entries
 
@@ -98,7 +98,7 @@ The task runs offline. Phase 01 builds and calibrates the fixture repository, re
   - `P01-A2` For `shipping-threshold`, the unpatched baseline fails the target assertion at `5000` cents and passes both regression assertions. The reference patch passes all assertions. Two independent regrades agree. Each control run and regrade retains individual results for all three expected checks (G3, G4, G5).
   - `P01-A3` Reject the bad `shipping-threshold` candidate for its regression at `4999` cents even though it passes the target assertion. Reject a patch that cannot apply to the verified baseline. Simulate an environment setup failure, a grading timeout, and a grader that skips an expected check. Each records an error stage and leaves the grade empty (G4, G5).
 
-- Status and public commit or PR references — `in-progress`. P0–P13 completed on the Phase branch and passed independent review: the fixed task, the `shipping-threshold` fixture, the Windows grading/regrading CLI, the failure-fixture matrix and a desensitized sample record are delivered locally, and candidate `2955e5a` passed the full gates and the real-container calibration. `feat/first-mvp-phase1` has been merged into `feat/first-mvp`; the public PR and post-merge verification complete together after all phases, per the owner's plan, and the references follow then.
+- Status and public commit or PR references — `pr-pending`. P0–P13 completed on the Phase branch and passed independent review: the fixed task, the `shipping-threshold` fixture, the Windows grading/regrading CLI, the failure-fixture matrix and a desensitized sample record are delivered, and candidate `2955e5a` passed the full gates and the real-container calibration. `feat/first-mvp-phase1` has been merged into `feat/first-mvp` and is submitted to `main` in the overall PR [#1](https://github.com/ANITOCE/rPatchTrial/pull/1); the post-merge verification and the `done` writeback wait for that merge.
 
 #### Phase 02 · Real Agent Loop and Run Evidence
 
@@ -114,7 +114,7 @@ The task runs offline. Phase 01 builds and calibrates the fixture repository, re
   - `P02-A3` A controlled model triggers natural termination without submission, budget exhaustion, and tool environment failure. Verify each record, actual request counts, and applicable container cleanup evidence. Independently regrading a saved task and candidate produces a new record traceable to the original grade (G2, G4, G5).
   - `P02-A4` Use a controlled model to run the actual `shipping-threshold` development test, read its failure, edit the shipping implementation, rerun the test successfully, and submit. The run record links the failure result, later model request, edit, rerun, and submission. All three independent grading checks pass (G2, G4, G5).
 
-- Status and public commit or PR references — `in-progress`. P0–P13 completed on the Phase branch and passed independent review: the `run` entry point, the execution container and tool loop, complete run records and their invariants, execution/grading workspace isolation, budget and abnormal-termination classification, regrading and recovery, and the bilingual usage instructions with a desensitized run-record sample are delivered locally. Candidate `6c74c13` passed the full gates, the real-container acceptance and the live-model loop, and the merge commit `8c61a08` passed the full gates again. `feat/first-mvp-phase2` has been merged into `feat/first-mvp`; the public PR and the post-merge-on-`main` verification complete together after all phases, per the owner's plan, and the references follow then.
+- Status and public commit or PR references — `pr-pending`. P0–P13 completed on the Phase branch and passed independent review: the `run` entry point, the execution container and tool loop, complete run records and their invariants, execution/grading workspace isolation, budget and abnormal-termination classification, regrading and recovery, and the bilingual usage instructions with a desensitized run-record sample are delivered. Candidate `6c74c13` passed the full gates, the real-container acceptance and the live-model loop, and the merge commit `8c61a08` passed the full gates again. `feat/first-mvp-phase2` has been merged into `feat/first-mvp` and is submitted to `main` in the overall PR [#1](https://github.com/ANITOCE/rPatchTrial/pull/1); the post-merge verification and the `done` writeback wait for that merge.
 
 ### 4.3 Sequencing and Independent Work
 
@@ -138,6 +138,7 @@ Record execution in one language using the [Phase template](../templates/phase-t
 - [ ] Evidence is available for the baseline, reference patch, bad candidate, no submission, budget exhaustion, and platform failure. The controls and candidate use the same fixed grading inputs.
 - [ ] Governance and quality checks pass. Open issues are closed or carried forward with requester approval. Branch disposition is recorded.
 - [ ] Both guides agree on content, status, and public references. Proposed changes pass publication boundary checks.
+- Current progress (2026-11-30) — The overall PR [#1](https://github.com/ANITOCE/rPatchTrial/pull/1) is open and both phases are `pr-pending`; this acceptance runs after the PR merges. Evidence already exists for the live agent run and independent grade (independently reviewed at P11), the baseline/reference/bad-candidate/no-submission/budget-exhaustion/platform-failure records, formatting and lint checks, the full test and real-container suites, and bilingual status and public-boundary checks. Still pending: the post-merge verification on `main`, the Phase `done` writeback, the branch disposition, and the sealing confirmation in [Section 9](#9-seal-both-guide-versions).
 
 ### 6.3 Regression Strategy
 
@@ -155,6 +156,7 @@ This is the first MVP. Phase 02 preserves the Phase 01 CLI, calibration controls
 - `0.2.0` (2026-11-24) — `codex-brainstorm` defined the `shipping-threshold` issue, development test, and grading controls. Phase 01 acceptance now includes a candidate that passes the target assertion and introduces a regression. The bilingual revision awaits requester review and approval.
 - `0.3.0` (2026-11-24) — `codex-brainstorm` documented the task choice, individual check evidence and handling of missing checks, and the controlled Phase 02 test feedback loop. The bilingual revision awaits requester review and approval.
 - `0.3.0` (2026-11-25) — The requester instructed the start of Phase 01 P0. The current bilingual revision is recorded as `accepted`.
+- `0.3.0` (2026-11-30) — After both phases were integrated locally and passed post-merge verification, the roadmap status moved to `pr-pending` and the overall PR reference and the current project-acceptance progress were recorded.
 
 ## 9. Seal Both Guide Versions
 

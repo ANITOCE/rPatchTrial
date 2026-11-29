@@ -2,12 +2,12 @@
 
 [中文](README.md)
 
-rPatchTrial measures how well code agents fix bugs by using fixed defect tasks and an independent acceptance environment. Developers can review the changes, tool feedback and grading, see exactly which step failed, and compare agent strategies on identical task inputs. Phase 01 ships a native Windows Rust CLI: candidates enter only as Git patches, grading restarts from the fixed commit in a clean Docker Linux container, and every run writes a reviewable per-check record.
+rPatchTrial measures how well code agents fix bugs by using fixed defect tasks and an independent acceptance environment. Developers can review the changes, tool feedback and grading, see exactly which step failed, and compare agent strategies on identical task inputs. The native Windows Rust CLI delivers two layers: candidates enter only as Git patches, grading restarts from the fixed commit in a clean Docker Linux container and writes a reviewable per-check record; `run` drives a real model inside an isolated execution container to read, edit and test code and to commit explicitly, recording every model request, tool result, budget and end reason.
 
 ## Current scope
 
 - Delivered (Phase 01): the fixed `shipping-threshold` task, the `grade`/`regrade`/`task validate` CLI entries, reference and wrong-candidate calibration, failure fixtures, grade records and regrade.
-- Delivered (Phase 02, integrated locally): the `run` entry point driving a real model through the execution container and tool loop, complete run records and their invariants, execution/grading workspace isolation, budget and abnormal-termination classification, regrading and anchored recovery. Both phases are merged into `feat/first-mvp`; the public PR and the post-merge-on-`main` verification follow as one submission, per the owner's plan.
+- Delivered (Phase 02): the `run` entry point driving a real model through the execution container and tool loop, complete run records and their invariants, execution/grading workspace isolation, budget and abnormal-termination classification, regrading and anchored recovery. Both phases are merged into `feat/first-mvp` and submitted to `main` in the overall PR [#1](https://github.com/ANITOCE/rPatchTrial/pull/1); the post-merge verification follows that merge.
 - Later iterations: official SWE-bench integration, additional model providers and batch orchestration.
 
 ## Prerequisites
@@ -31,7 +31,7 @@ The unmodified baseline exits `1`; the reference patch exits `0`. Each run write
 ## Documentation
 
 - [Development guide](docs/plan/first-mvp-guide.en.md): roadmap, phase status and acceptance criteria ([中文](docs/plan/first-mvp-guide.md)).
-- [Usage](docs/usage.en.md): arguments, exit codes, error codes and record fields for `grade`, `regrade` and `task validate` ([中文](docs/usage.md)).
+- [Usage](docs/usage.en.md): arguments, exit codes, error codes and record fields for `run`, `grade`, `regrade` and `task validate` ([中文](docs/usage.md)).
 - [Task description](tasks/shipping-threshold/README.en.md): problem, fixed inputs, the three checks, reference/wrong patches and reproduction commands ([中文](tasks/shipping-threshold/README.md)).
 - [Problem statement](tasks/shipping-threshold/problem.md).
 - [Failure fixtures](tasks/shipping-threshold/fixtures/README.en.md): target stages, error codes and valid preconditions.
