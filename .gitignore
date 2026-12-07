@@ -37,3 +37,6 @@ rustc-ice-*.txt
 
 # Local grading records
 /runs/
+
+# Local development secrets
+/.env
