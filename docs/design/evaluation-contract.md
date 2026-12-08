@@ -105,15 +105,15 @@
 | S1 正常只读规划 + 可写修复 | 规划 `plan-ready`/`deliverable-produced`；修复 `candidate-confirmed`/`deliverable-produced` | `confirmed`/`frozen`，补丁非空 | 补丁已应用、无基础设施失败、预期检查非空且已执行、判定有效 | 阶段正常；候选已提交；评分有效 | `submitted=1`；事实全部成立时 `validScoring=1` |
 | S2a 修复预算耗尽，已有候选，评分成功 | 修复 `budget-exhausted`/`budget-exhausted`（或 `host-terminated`） | `confirmed`/`frozen` | 独立评分预算下完成，补丁已应用、无基础设施失败、预期检查已执行 | 阶段预算耗尽；候选已提交；评分有效 | `submitted=1`、`validScoring=1` |
 | S2b 同 S2a，评分容器在应用前失败 | 修复 `budget-exhausted`/`budget-exhausted` | `confirmed`/`frozen` | `patchApply.attempted=false`、`patchApply.applied=false`、`infraFailure=true` → `scoring-error` | 阶段预算耗尽；候选已提交；评分基础设施失败 | `submitted=1`、`validScoring=0`；不得归为 `patch-apply-failed` |
-| S3 修复预算耗尽，无有效候选 | 修复 `budget-exhausted`/`budget-exhausted`；记录无候选原因 | `absent` | 不开始；`missing-candidate`/`not-run` | 阶段预算耗尽；候选缺失；无评分覆盖 | `submitted=0`、`validScoring=0`；不得出现 `unresolved` |
-| S4a 进程退出成功但模型报错，无此前候选 | `exitCode=0`、末端事件为模型错误、`failed`/`model-service-error` | `absent` | 不开始；`missing-candidate`/`not-run` | 阶段失败/模型错误；不得判为已提交 | 不计入 `validScoring`；保留原始末端事件 |
+| S3 修复预算耗尽，无有效候选 | 修复 `budget-exhausted`/`budget-exhausted`；记录无候选原因 | `absent` | 不开始；`missing-candidate`（未尝试评分） | 阶段预算耗尽；候选缺失；无评分覆盖 | `submitted=0`、`validScoring=0`；不得出现 `unresolved` |
+| S4a 进程退出成功但模型报错，无此前候选 | `exitCode=0`、末端事件为模型错误、`failed`/`model-service-error` | `absent` | 不开始；`missing-candidate`（未尝试评分） | 阶段失败/模型错误；不得判为已提交 | 不计入 `validScoring`；保留原始末端事件 |
 | S4b 同 S4a，此前已有确认候选 | `failed`/`model-service-error`；此前候选保留 | `confirmed`/`frozen` | 按实际评分事实计算 | 阶段失败；候选已提交；评分状态按事实 | `submitted=1`；`validScoring` 取决于评分事实 |
 | S5 有效候选遭遇评分基础设施失败 | `candidate-confirmed`/`deliverable-produced`；候选有效 | `confirmed`/`frozen` | `infraFailure=true` → `scoring-error`；补丁已应用但预期检查未执行同样归 `scoring-error` | `scoring-error`；不得记为 `unresolved` 或 `patch-apply-failed` | `submitted=1`、`validScoring=0` |
 | S6 同一实例先后评分两个候选 | 两次修复/评分阶段均按实际记录；候选各自有效 | 两个候选，各自 `frozen`，各有 `candidateIndex` | 两个不同 `scoringRunId`，各自引用自己的候选冻结和补丁摘要 | 保留 `candidateScoringRuns[]` 两条；实例汇总按 `designatedCandidateLabel` 计数 | 实例 `submitted=1`；`validScoring` 只按指定候选计 0/1 |
 | S7 直接修复（无规划） | 直接修复 `rw` 挂载，从基线开始；`candidate-confirmed`/`deliverable-produced` 或按实际 | `confirmed`/`frozen` 或 `absent` | 有候选则按实际评分；无候选则 `missing-candidate` | 按实际阶段/候选/评分状态 | 与 S1/S3 相同规则 |
 | S8 环境失败与预算耗尽同时出现 | `failed`/`tool-environment-failure` 优先于 `budget-exhausted` | 已有候选可保留但标注环境失败 | 评分可保留但结论标注不完全 | 阶段环境失败；评分证据保留 | 环境失败单独计数，不并入有效评分 |
-| S9 宿主在规划阶段时限到达时终止 CLI，无末端事件 | `budget-exhausted`/`host-terminated`；`agentProcess.timedOut=true`；`terminalEvent=null`；`hostTermination.occurred=true` 和清理证据 | `absent` | 不开始；`missing-candidate`/`not-run` | 阶段预算耗尽/宿主终止；无计划；无评分 | 不计入 `validScoring`；不得要求 CLI 末端事件 |
-| S9b 宿主超时终止且随后清理失败 | `failed`/`tool-environment-failure`（清理失败优先）；`hostTermination.occurred=true`；`terminalEvent=null`；保留清理失败证据 | `absent` | 不开始；`missing-candidate`/`not-run` | 阶段环境失败；宿主终止事实仍保留 | 不计入 `validScoring`；事件可空规则不因最终分类改变 |
+| S9 宿主在规划阶段时限到达时终止 CLI，无末端事件 | `budget-exhausted`/`host-terminated`；`agentProcess.timedOut=true`；`terminalEvent=null`；`hostTermination.occurred=true` 和清理证据 | `absent` | 不开始；`missing-candidate`（未尝试评分） | 阶段预算耗尽/宿主终止；无计划；无评分 | 不计入 `validScoring`；不得要求 CLI 末端事件 |
+| S9b 宿主超时终止且随后清理失败 | `failed`/`tool-environment-failure`（清理失败优先）；`hostTermination.occurred=true`；`terminalEvent=null`；保留清理失败证据 | `absent` | 不开始；`missing-candidate`（未尝试评分） | 阶段环境失败；宿主终止事实仍保留 | 不计入 `validScoring`；事件可空规则不因最终分类改变 |
 | S10 规划阶段正常产出有效计划，尚无候选 | `plan-ready`/`deliverable-produced`；计划在工作区外 | 不要求候选；`absent` 是正常状态 | 不评分；尚未进入修复 | 规划正常；候选尚未产生 | `submitted=0`；不得记为 `ended-without-candidate` 或阶段失败 |
 | S11 基础设施正常，补丁尝试应用但失败，预期检查因此未执行 | 阶段正常结束并提交候选 | `confirmed`/`frozen` | `patchApply.attempted=true`、`applied=false`、`infraFailure=false`；预期检查未执行 | `patch-apply-failed`，不得归为 `scoring-error` | `submitted=1`、`validScoring=0`；保留应用失败证据 |
 
