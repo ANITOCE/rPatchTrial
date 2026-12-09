@@ -26,12 +26,17 @@ rustc-ice-*.txt
 # Local development workflow artifacts
 /specs/
 /.specify/
+/docs/templates/
 /docs/phases/
 /docs/superpowers/
 /.superpowers/
 /.worktrees/
+/AGENTS.md
+/AGENTS.en.md
 /.github/skills/speckit-*/
 
 # Local grading records
 /runs/
-/docs/templates/
+
+# Local development secrets
+/.env
