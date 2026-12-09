@@ -2,12 +2,14 @@
 
 [简体中文](evaluation-foundation-guide.md)
 
+> **Sealed (2026-12-09)** — Phase 01 of the evaluation foundation is complete and passed project-level acceptance, so this guide is sealed. Later iterations create a new guide and note the relationship to this sealed version.
+
 ## Document Information
 
 - Project and scenario — rPatchTrial, an iteration after the first MVP.
 - Guide identifier and version — `evaluation-foundation`, `0.1.0`.
-- Status — `accepted`, approved by the project owner on 2026-12-07.
-- Owner, created, and last updated — rPatchTrial project owner, 2026-12-07, 2026-12-07.
+- Status — `done`, sealed by the project owner on 2026-12-09 after confirming project-level acceptance.
+- Owner, created, and last updated — rPatchTrial project owner, 2026-12-07, 2026-12-09.
 - Public repository — [ANITOCE/rPatchTrial](https://github.com/ANITOCE/rPatchTrial).
 - Verification tools — SWE-bench `5.0.2`, Docker Desktop Linux amd64, Git, and external CLI candidate Pi `1.8.0`.
 
@@ -107,11 +109,12 @@ Quote the relevant roadmap entry verbatim in the Phase record and record executi
 
 ### 6.2 Project Acceptance (Before Sealing)
 
-- [ ] Phase 01 is complete, with retrievable evidence for `AC-01`, `AC-02`, and `AC-03`.
-- [ ] The Constitution and project quality gates are satisfied, including approval of applicable exceptions.
-- [ ] Risks affecting current acceptance are closed, or the owner has approved the corresponding scope adjustment.
-- [ ] Branch cleanup was authorized or the branch retention decision is recorded.
-- [ ] Both roadmap statuses agree, and the integration branch's cumulative changes against main satisfy approved scope and disclosure boundaries.
+- [x] Phase 01 is complete, with retrievable evidence for `AC-01`, `AC-02`, and `AC-03`.
+- [x] The Constitution and project quality gates are satisfied, including approval of applicable exceptions.
+- [x] Risks affecting current acceptance are closed, or the owner has approved the corresponding scope adjustment.
+- [x] Branch cleanup was authorized or the branch retention decision is recorded.
+- [x] Both roadmap statuses agree, and the integration branch's cumulative changes against main satisfy approved scope and disclosure boundaries.
+- Acceptance conclusion (2026-12-09) — The project owner confirmed that project-level acceptance is complete and allowed it to pass. Phase 01 is marked `done`, and this guide is sealed under [Section 9](#9-seal-both-guide-versions). Evidence includes the independent P7 and P11 reviews, post-merge full verification of merge commit `535301d`, the disclosure boundary check, and retrievable evidence for `AC-01`–`AC-03`. The Phase development branch is retained under the recorded retention decision.
 
 ### 6.3 Regression Strategy for the Existing Project
 
@@ -135,6 +138,7 @@ Use the first MVP's fixed shipping-threshold task and the existing `run`, `grade
 | Version | Date | Public Change Summary and Rationale | Author | Reviewer |
 |---|---|---|---|---|
 | 0.1.0 | 2026-12-07 | Define the first part's scope, interface ownership, and acceptance, with host-proxied model calls | Codex | Project owner (2026-12-07) |
+| 0.1.0 | 2026-12-09 | Phase 01 complete and project acceptance passed; roadmap status written back as `done` and both guides sealed | Project owner | Project owner (2026-12-09) |
 
 ## 9. Seal Both Guide Versions
 
@@ -142,9 +146,11 @@ Use the first MVP's fixed shipping-threshold task and the existing `run`, `grade
 
 After Section 6.2 passes and the owner confirms sealing, update the status, seal date, and read-only banner of both guides together. Set their local read-only attributes and include the seal commit in the final PR candidate.
 
+Seal record — 2026-12-09: After project acceptance passed, the project owner confirmed the seal. Both guides are `done`, carry the seal banner and date, and have local read-only attributes set; the seal commit ships with the final PR.
+
 ### 9.2 Post-Seal Verification
 
-- [ ] The seal commit contains both guides with matching status, banners, and dates.
-- [ ] Both files' local read-only attributes and the final delivery evidence were verified.
+- [x] The seal commit contains both guides with matching status, banners, and dates.
+- [x] Both files' local read-only attributes and the final delivery evidence were verified.
 
 Create a new pair of guides for any later revision, replacement, or erratum and explain its relationship to the sealed version.
