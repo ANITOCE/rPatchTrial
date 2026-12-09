@@ -73,7 +73,7 @@ Check public content and links in both guides before publication. Use the projec
 
 | Phase | Name | Goals | Dependencies | Public Deliverable Summary | Status |
 |---|---|---|---|---|---|
-| Phase 01 | Evaluation contracts and feasibility | G1, G2, G3 | First MVP delivered | Minimum contracts and findings from both probes | `planned` |
+| Phase 01 | Evaluation contracts and feasibility | G1, G2, G3 | First MVP delivered | Minimum contracts and findings from both probes | `done` |
 
 ### 4.2 Phase Entries
 
@@ -87,7 +87,7 @@ Check public content and links in both guides before publication. Use the projec
 - `AC-01` (G1) — Check the responsibilities and handoffs for all six steps. Cover normal read-only planning and writable repair, budget exhaustion with or without a confirmed candidate, process exit code zero with a recorded model error, and scoring infrastructure failure for a valid candidate. Define the expected stage state, candidate, and scoring coverage in each case.
 - `AC-02` (G2) — Under the same instance, baseline, scorer, and image conditions, both non-empty patches apply successfully. The official gold patch passes target and regression checks and is resolved. The negative control runs the expected checks and is unresolved. Link each per-instance test result to the frozen patch, unique scoring identifier, and runtime.
 - `AC-03` (G3) — One open-source CLI calls live DeepSeek non-interactively through a throwaway host proxy probe and exercises stage permissions within the same selected evaluation runtime and isolation boundary. Check the configured and actually requested model, along with the live service-reported model identifier or equivalent verifiable service evidence. Verify normal and error termination, readable and write-protected task workspace access during planning, a usable plan handoff, and the expected effect in the writable repair control. Any task containers used must follow Section 2. Check Pi first. If it falls short of the required evidence, record the gap and assess other candidates under the same conditions.
-- Status — `planned`.
+- Status — `done`.
 
 ### 4.3 Sequencing and Independent Work
 
